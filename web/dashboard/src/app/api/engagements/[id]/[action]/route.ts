@@ -3,7 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@/lib/auth";
 import { apiPost, ApiError } from "@/lib/api-client";
 
-const ALLOWED_ACTIONS = new Set(["pause", "resume", "abort", "complete", "clone"]);
+const ALLOWED_ACTIONS = new Set(["activate", "pause", "resume", "abort", "complete", "clone"]);
 
 export async function POST(
   req: NextRequest,

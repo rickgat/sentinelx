@@ -161,6 +161,9 @@ fn to_view(e: &Engagement) -> EngagementView {
         description: None,
         scopes: e.scope.iter().map(scope_to_string).collect(),
         status: status_to_string(e.status).to_owned(),
+        max_intensity: Some(crate::adapters::engagement::intensity_to_view(
+            e.max_intensity,
+        )),
         created_at: e.created_at.to_string(),
         updated_at: e.updated_at.to_string(),
     }
