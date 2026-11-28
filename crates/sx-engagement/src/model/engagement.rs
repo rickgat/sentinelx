@@ -554,6 +554,6 @@ mod tests {
         assert_eq!(back.created_by, None);
         let attributed = e.with_created_by("abc");
         let v = serde_json::to_value(&attributed).unwrap();
-        assert_eq!(v["created_by"], "abc");
+        assert_eq!(v.get("created_by").and_then(|c| c.as_str()), Some("abc"));
     }
 }
