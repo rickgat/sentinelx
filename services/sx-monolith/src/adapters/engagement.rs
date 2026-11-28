@@ -31,7 +31,9 @@ use sx_api::port::{
     EngagementPortError, EngagementServicePort, EngagementTransitionPort, KillSwitchPort,
     KillSwitchTrigger,
 };
-use sx_api::view::engagement_view::{CreateEngagementView, EngagementView, UpdateEngagementView};
+use sx_api::view::engagement_view::{
+    CreateEngagementView, EngagementIntensityView, EngagementView, UpdateEngagementView,
+};
 use sx_core::value_object::ids::{EngagementId, TenantId};
 use sx_engagement::controller::create_engagement::CreateEngagementUseCase;
 use sx_engagement::controller::trigger_kill_switch::TriggerKillSwitchUseCase;
@@ -40,6 +42,7 @@ use sx_engagement::model::intensity::ScanIntensity;
 use sx_engagement::model::scope_target::ScopeTarget;
 use sx_engagement::port::EngagementRepository;
 use sx_engagement::service::clock::SystemClock;
+use sx_engagement::service::dual_approval::{ApprovalPolicy, ApprovalThresholds};
 use sx_engagement::service::kill_switch::{
     InMemoryKillSwitch, KillReason, KillSwitch, KillSwitchScope,
 };
@@ -124,19 +127,23 @@ impl EngagementServicePort for EngagementAdapter {
         // request body schema in Phase 1.5 will carry explicit dates.
         let window_end = now + Duration::from_secs(60 * 60 * 24);
 
+        // Default ceiling when the caller omits `max_intensity`:
+        // `SafeInteractive` permits the Enumeration phase (low-rate,
+        // non-mutating probes) so a freshly-created engagement can actually
+        // produce findings. `ActiveExploit` / `RedTeam` are never defaulted —
+        // they require an explicit opt-in on the request AND satisfying the
+        // dual-approval gate before `activate` will succeed.
+        let max_intensity = req
+            .max_intensity
+            .map_or(ScanIntensity::SafeInteractive, intensity_from_view);
+
         let request = CreateEngagementRequest {
             tenant_id: tenant,
             name: req.name,
             scope,
             window_start: now,
             window_end,
-            // Default ceiling: SafeInteractive. The create View carries no
-            // intensity field yet, so new engagements default here. This
-            // permits the Enumeration phase (low-rate, non-mutating probes —
-            // security-header / TLS finding scanners) in addition to passive
-            // Recon; ActiveExploit / RedTeam still require an explicit higher
-            // ceiling once the View exposes the field.
-            max_intensity: ScanIntensity::SafeInteractive,
+            max_intensity,
         };
         let resp = self.create_uc.execute(request).await.map_err(domain_err)?;
         let engagement = self
@@ -275,6 +282,23 @@ impl EngagementTransitionPort for EngagementTransitionAdapter {
         // Unlike `resume` we do NOT require a prior Paused state; the raw
         // `transition_to` rejects any other source edge as
         // `InvalidStateTransition` → 403.
+        //
+        // Dual-approval gate: engagements whose ceiling is `ActiveExploit`
+        // or `RedTeam` (`ScanIntensity::requires_dual_approval`) must carry
+        // enough unique approvals before they may go live — the same rule
+        // `sx_engagement::ActivateEngagementUseCase` enforces. Lower tiers
+        // keep the historical single-operator activation (gated only by
+        // the `engagements:transition` permission) because the HTTP API
+        // exposes no approval-recording endpoint yet.
+        let tenant = parse_tenant(tenant_id)?;
+        let eid = parse_engagement_id(engagement_id)?;
+        let current = self
+            .repo
+            .find_by_id(tenant, eid)
+            .await
+            .map_err(domain_err)?
+            .ok_or(EngagementPortError::NotFound)?;
+        check_activation_approvals(&current)?;
         self.run_transition(tenant_id, engagement_id, EngagementStatus::Active)
             .await
     }
@@ -355,6 +379,47 @@ impl EngagementTransitionPort for EngagementTransitionAdapter {
         self.run_transition(tenant_id, engagement_id, EngagementStatus::Completed)
             .await
     }
+}
+
+/// Approval thresholds applied at activate-time.
+///
+/// Equals [`ApprovalThresholds::from_engagement_config`] anchored at the
+/// most conservative `default_intensity` (`passive`): `ActiveExploit` needs
+/// 2 unique approvers, `RedTeam` needs 3. The operator's `EngagementConfig`
+/// is not threaded into this adapter yet, so we fail closed on the strictest
+/// chain rather than a looser one.
+const ACTIVATION_THRESHOLDS: ApprovalThresholds = ApprovalThresholds {
+    theoretical: 1,
+    passive_validation: 1,
+    safe_interactive: 2,
+    active_exploit: 2,
+    red_team: 3,
+};
+
+/// Refuse activation of a dual-approval-tier engagement whose approval
+/// ledger is short. Returns a descriptive `Conflict` (HTTP 409) so the
+/// dashboard can show the operator *why* the engagement did not start.
+fn check_activation_approvals(e: &Engagement) -> Result<(), EngagementPortError> {
+    if !e.max_intensity.requires_dual_approval() {
+        return Ok(());
+    }
+    let policy = ApprovalPolicy::from_thresholds(e.max_intensity, &ACTIVATION_THRESHOLDS);
+    if policy.met(&e.approvals) {
+        return Ok(());
+    }
+    let have = e.unique_approver_count();
+    tracing::warn!(
+        tenant_id = %e.tenant_id,
+        engagement_id = %e.id,
+        intensity = %e.max_intensity,
+        have,
+        need = policy.required_count,
+        "activation denied: approvals insufficient"
+    );
+    Err(EngagementPortError::Conflict(format!(
+        "activation of a {} engagement requires {} unique approvals ({have} on file)",
+        e.max_intensity, policy.required_count
+    )))
 }
 
 /// Map domain errors raised during a transition.
@@ -506,6 +571,7 @@ fn to_view(e: &Engagement, description: Option<String>) -> EngagementView {
         description,
         scopes: e.scope.iter().map(scope_to_string).collect(),
         status: status_to_string(e.status).to_owned(),
+        max_intensity: Some(intensity_to_view(e.max_intensity)),
         created_at: e.created_at.to_string(),
         updated_at: e.updated_at.to_string(),
     }
@@ -519,6 +585,29 @@ fn scope_to_string(t: &ScopeTarget) -> String {
         ScopeTarget::Domain(d) => d.clone(),
         ScopeTarget::Url(u) => u.to_string(),
         ScopeTarget::Arn(a) | ScopeTarget::RepoUrl(a) => a.clone(),
+    }
+}
+
+/// Wire → domain intensity. Variant-for-variant; the wire enum mirrors
+/// [`ScanIntensity`] including its `snake_case` names.
+pub(crate) const fn intensity_from_view(v: EngagementIntensityView) -> ScanIntensity {
+    match v {
+        EngagementIntensityView::Theoretical => ScanIntensity::Theoretical,
+        EngagementIntensityView::PassiveValidation => ScanIntensity::PassiveValidation,
+        EngagementIntensityView::SafeInteractive => ScanIntensity::SafeInteractive,
+        EngagementIntensityView::ActiveExploit => ScanIntensity::ActiveExploit,
+        EngagementIntensityView::RedTeam => ScanIntensity::RedTeam,
+    }
+}
+
+/// Domain → wire intensity.
+pub(crate) const fn intensity_to_view(i: ScanIntensity) -> EngagementIntensityView {
+    match i {
+        ScanIntensity::Theoretical => EngagementIntensityView::Theoretical,
+        ScanIntensity::PassiveValidation => EngagementIntensityView::PassiveValidation,
+        ScanIntensity::SafeInteractive => EngagementIntensityView::SafeInteractive,
+        ScanIntensity::ActiveExploit => EngagementIntensityView::ActiveExploit,
+        ScanIntensity::RedTeam => EngagementIntensityView::RedTeam,
     }
 }
 
@@ -780,6 +869,186 @@ mod tests {
             adapter.abort(&tenant, &id, "r").await.unwrap_err(),
             EngagementPortError::NotFound
         ));
+    }
+
+    // -----------------------------------------------------------------
+    // Create — `max_intensity` threading (POST /v1/engagements adapter)
+    // -----------------------------------------------------------------
+
+    fn service_with_repo() -> (
+        Arc<dyn EngagementServicePort>,
+        Arc<dyn EngagementRepository>,
+    ) {
+        let repo: Arc<dyn EngagementRepository> = Arc::new(InMemoryEngagementRepository::default());
+        let bundle = build(None, Arc::clone(&repo));
+        (bundle.service, repo)
+    }
+
+    fn create_body(max_intensity: Option<EngagementIntensityView>) -> CreateEngagementView {
+        CreateEngagementView {
+            name: "Q4 pentest".into(),
+            description: None,
+            scopes: vec!["example.com".into()],
+            max_intensity,
+        }
+    }
+
+    async fn stored_ceiling(
+        repo: &Arc<dyn EngagementRepository>,
+        view: &EngagementView,
+    ) -> ScanIntensity {
+        let tenant = parse_tenant(&view.tenant_id).unwrap();
+        let eid = parse_engagement_id(&view.id).unwrap();
+        repo.find_by_id(tenant, eid)
+            .await
+            .unwrap()
+            .expect("engagement persisted")
+            .max_intensity
+    }
+
+    #[tokio::test]
+    async fn create_without_max_intensity_defaults_to_safe_interactive() {
+        let (svc, repo) = service_with_repo();
+        let view = svc
+            .create(&fixed_tenant().to_string(), create_body(None))
+            .await
+            .expect("create");
+        assert_eq!(view.status, "draft");
+        assert_eq!(
+            view.max_intensity,
+            Some(EngagementIntensityView::SafeInteractive)
+        );
+        assert_eq!(
+            stored_ceiling(&repo, &view).await,
+            ScanIntensity::SafeInteractive
+        );
+    }
+
+    #[tokio::test]
+    async fn create_with_explicit_max_intensity_is_stored() {
+        for (wire, domain) in [
+            (
+                EngagementIntensityView::Theoretical,
+                ScanIntensity::Theoretical,
+            ),
+            (
+                EngagementIntensityView::PassiveValidation,
+                ScanIntensity::PassiveValidation,
+            ),
+            (
+                EngagementIntensityView::ActiveExploit,
+                ScanIntensity::ActiveExploit,
+            ),
+            (EngagementIntensityView::RedTeam, ScanIntensity::RedTeam),
+        ] {
+            let (svc, repo) = service_with_repo();
+            let view = svc
+                .create(&fixed_tenant().to_string(), create_body(Some(wire)))
+                .await
+                .expect("create");
+            assert_eq!(view.max_intensity, Some(wire));
+            assert_eq!(stored_ceiling(&repo, &view).await, domain);
+        }
+    }
+
+    #[test]
+    fn intensity_mapping_round_trips() {
+        for i in [
+            ScanIntensity::Theoretical,
+            ScanIntensity::PassiveValidation,
+            ScanIntensity::SafeInteractive,
+            ScanIntensity::ActiveExploit,
+            ScanIntensity::RedTeam,
+        ] {
+            assert_eq!(intensity_from_view(intensity_to_view(i)), i);
+            // Wire names must match the domain's serde names exactly.
+            assert_eq!(
+                serde_json::to_value(intensity_to_view(i)).unwrap(),
+                serde_json::to_value(i).unwrap()
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Activate — FSM + dual-approval gate
+    // -----------------------------------------------------------------
+
+    fn adapter_with(e: Engagement) -> (EngagementTransitionAdapter, String, String) {
+        let repo = Arc::new(InMemoryEngagementRepository::default());
+        let (tenant, id) = (e.tenant_id.to_string(), e.id.to_string());
+        repo.seed_one(e);
+        (
+            EngagementTransitionAdapter {
+                repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
+            },
+            tenant,
+            id,
+        )
+    }
+
+    #[tokio::test]
+    async fn activate_from_draft_succeeds_for_safe_interactive() {
+        let (adapter, tenant, id) = adapter_at(EngagementStatus::Draft);
+        let view = adapter.activate(&tenant, &id).await.expect("activate");
+        assert_eq!(view.status, "active");
+    }
+
+    #[tokio::test]
+    async fn activate_from_active_or_terminal_is_forbidden() {
+        for s in [
+            EngagementStatus::Active,
+            EngagementStatus::Completed,
+            EngagementStatus::Aborted,
+        ] {
+            let (adapter, tenant, id) = adapter_at(s);
+            assert!(matches!(
+                adapter.activate(&tenant, &id).await.unwrap_err(),
+                EngagementPortError::Forbidden
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn activate_high_intensity_without_approvals_is_conflict() {
+        for (intensity, need) in [
+            (ScanIntensity::ActiveExploit, 2),
+            (ScanIntensity::RedTeam, 3),
+        ] {
+            let mut e = sample_engagement();
+            e.max_intensity = intensity;
+            let (adapter, tenant, id) = adapter_with(e);
+            let err = adapter.activate(&tenant, &id).await.unwrap_err();
+            let msg = match err {
+                EngagementPortError::Conflict(msg) => msg,
+                other => format!("unexpected error variant: {other:?}"),
+            };
+            assert!(
+                msg.contains(&format!("requires {need} unique approvals")),
+                "expected Conflict naming {need} approvals, got: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn activate_high_intensity_with_sufficient_approvals_succeeds() {
+        use sx_core::value_object::ids::UserId;
+        use sx_engagement::model::engagement::EngagementApproval;
+        let mut e = sample_engagement();
+        e.max_intensity = ScanIntensity::ActiveExploit;
+        for _ in 0..2 {
+            e.add_approval(EngagementApproval::new(
+                UserId::new(),
+                OffsetDateTime::UNIX_EPOCH,
+            ))
+            .unwrap();
+        }
+        let (adapter, tenant, id) = adapter_with(e);
+        let view = adapter.activate(&tenant, &id).await.expect("activate");
+        assert_eq!(view.status, "active");
+        assert_eq!(
+            view.max_intensity,
+            Some(EngagementIntensityView::ActiveExploit)
+        );
     }
 
     #[tokio::test]

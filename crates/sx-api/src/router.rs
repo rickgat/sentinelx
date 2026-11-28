@@ -4388,4 +4388,120 @@ mod tests {
         let res = router.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
     }
+
+    // -----------------------------------------------------------------
+    // POST /v1/engagements — `max_intensity` wire contract
+    // -----------------------------------------------------------------
+
+    /// Records the `max_intensity` the handler forwarded to the port and
+    /// echoes it back (`None` ⇒ the adapter default, modelled here as
+    /// `safe_interactive` to mirror the monolith composition root).
+    #[derive(Default)]
+    struct RecordingEngagements {
+        calls: std::sync::Mutex<Vec<Option<crate::view::engagement_view::EngagementIntensityView>>>,
+    }
+    #[async_trait]
+    impl EngagementServicePort for RecordingEngagements {
+        async fn create(
+            &self,
+            t: &str,
+            r: CreateEngagementView,
+        ) -> Result<EngagementView, EngagementPortError> {
+            self.calls.lock().unwrap().push(r.max_intensity);
+            Ok(EngagementView {
+                id: "00000000-0000-0000-0000-000000000001".into(),
+                tenant_id: t.to_owned(),
+                name: r.name,
+                description: r.description,
+                scopes: r.scopes,
+                status: "draft".into(),
+                max_intensity: Some(r.max_intensity.unwrap_or(
+                    crate::view::engagement_view::EngagementIntensityView::SafeInteractive,
+                )),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            })
+        }
+        async fn list(
+            &self,
+            _t: &str,
+            _o: u64,
+            _l: u32,
+        ) -> Result<Vec<EngagementView>, EngagementPortError> {
+            Ok(vec![])
+        }
+        async fn get(&self, _t: &str, _i: &str) -> Result<EngagementView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn update(
+            &self,
+            _t: &str,
+            _i: &str,
+            _r: UpdateEngagementView,
+        ) -> Result<EngagementView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+    }
+
+    async fn post_engagement(
+        stub: &Arc<RecordingEngagements>,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut state = make_state_with_perms(&["engagement:write"]);
+        state.engagements = Arc::clone(stub) as Arc<dyn EngagementServicePort>;
+        let router = build_router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/engagements")
+            .header("authorization", "Bearer x")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let v = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, v)
+    }
+
+    #[tokio::test]
+    async fn create_engagement_forwards_explicit_max_intensity() {
+        use crate::view::engagement_view::EngagementIntensityView;
+        let stub = Arc::new(RecordingEngagements::default());
+        let (status, v) = post_engagement(
+            &stub,
+            r#"{"name":"q4","scopes":["example.com"],"max_intensity":"active_exploit"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(v["data"]["max_intensity"], "active_exploit");
+        assert_eq!(
+            stub.calls.lock().unwrap().as_slice(),
+            &[Some(EngagementIntensityView::ActiveExploit)]
+        );
+    }
+
+    #[tokio::test]
+    async fn create_engagement_without_max_intensity_forwards_none() {
+        let stub = Arc::new(RecordingEngagements::default());
+        let (status, v) = post_engagement(&stub, r#"{"name":"q4","scopes":["example.com"]}"#).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(v["data"]["max_intensity"], "safe_interactive");
+        assert_eq!(stub.calls.lock().unwrap().as_slice(), &[None]);
+    }
+
+    #[tokio::test]
+    async fn create_engagement_rejects_unknown_max_intensity() {
+        let stub = Arc::new(RecordingEngagements::default());
+        let (status, _) = post_engagement(
+            &stub,
+            r#"{"name":"q4","scopes":["example.com"],"max_intensity":"maximum_overdrive"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            stub.calls.lock().unwrap().is_empty(),
+            "invalid intensity must be rejected before reaching the port"
+        );
+    }
 }

@@ -24,6 +24,13 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useToast } from "@/components/toast";
+import {
+  DEFAULT_ENGAGEMENT_INTENSITY,
+  INTENSITY_OPTIONS,
+  intensityOption,
+  isEngagementIntensity,
+  type EngagementIntensity,
+} from "@/lib/engagement-intensity";
 import type { Engagement, EngagementStatus } from "@/lib/types";
 
 const statusVariant: Record<EngagementStatus, "info" | "success" | "medium" | "outline"> = {
@@ -157,12 +164,18 @@ function NewEngagementDialog({ open, onOpenChange, onCreated, onError }: DialogP
   const [name, setName] = React.useState("");
   const [description, setDescription] = React.useState("");
   const [scopesText, setScopesText] = React.useState("");
+  const [intensity, setIntensity] = React.useState<EngagementIntensity>(
+    DEFAULT_ENGAGEMENT_INTENSITY,
+  );
   const [submitting, setSubmitting] = React.useState(false);
+
+  const selectedIntensity = intensityOption(intensity);
 
   function reset() {
     setName("");
     setDescription("");
     setScopesText("");
+    setIntensity(DEFAULT_ENGAGEMENT_INTENSITY);
   }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -178,7 +191,11 @@ function NewEngagementDialog({ open, onOpenChange, onCreated, onError }: DialogP
 
     setSubmitting(true);
     try {
-      const body: Record<string, unknown> = { name: name.trim(), scopes };
+      const body: Record<string, unknown> = {
+        name: name.trim(),
+        scopes,
+        max_intensity: intensity,
+      };
       if (description.trim().length > 0) {
         body.description = description.trim();
       }
@@ -285,6 +302,36 @@ function NewEngagementDialog({ open, onOpenChange, onCreated, onError }: DialogP
               rows={4}
               className="flex w-full rounded-sx border border-border bg-transparent px-3 py-2 text-sm text-foreground shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="engagement-intensity">Max scan intensity</Label>
+            <select
+              id="engagement-intensity"
+              value={intensity}
+              onChange={(event) => {
+                const next = event.currentTarget.value;
+                if (isEngagementIntensity(next)) setIntensity(next);
+              }}
+              aria-describedby="engagement-intensity-help"
+              className="h-9 w-full rounded-sx border border-border bg-transparent px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              {INTENSITY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value} className="bg-card text-foreground">
+                  {opt.label}
+                  {opt.value === DEFAULT_ENGAGEMENT_INTENSITY ? " (default)" : ""}
+                </option>
+              ))}
+            </select>
+            <p
+              id="engagement-intensity-help"
+              className={
+                selectedIntensity?.requiresApproval === true
+                  ? "text-[11px] text-high"
+                  : "text-[11px] text-muted-foreground"
+              }
+            >
+              {selectedIntensity?.description}
+            </p>
           </div>
           <div className="mt-2 flex justify-end gap-2">
             <Button

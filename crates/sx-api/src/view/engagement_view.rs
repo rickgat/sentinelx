@@ -6,6 +6,32 @@
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
+/// Engagement scan-intensity ceiling on the wire.
+///
+/// Mirrors `sx_engagement::model::intensity::ScanIntensity` variant-for-variant
+/// and uses the same `snake_case` wire names (`theoretical`,
+/// `passive_validation`, `safe_interactive`, `active_exploit`, `red_team`).
+/// `sx-api` does not depend on `sx-engagement`, so the composition root maps
+/// between the two. Ordered from least to most aggressive.
+///
+/// An unknown value fails JSON deserialisation, which the
+/// [`crate::extractor::json::ValidatedJson`] extractor surfaces as
+/// `400 Bad Request`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngagementIntensityView {
+    /// Reasoning over existing data; no network I/O.
+    Theoretical,
+    /// Passive validation only (DNS / WHOIS / CT logs).
+    PassiveValidation,
+    /// Low-rate, non-mutating probes. Permits the Enumeration phase.
+    SafeInteractive,
+    /// Active exploit attempts. Subject to the dual-approval gate.
+    ActiveExploit,
+    /// Full red-team. Subject to the dual-approval gate.
+    RedTeam,
+}
+
 /// Create-engagement request body.
 #[derive(Debug, Deserialize, Validate)]
 pub struct CreateEngagementView {
@@ -19,6 +45,11 @@ pub struct CreateEngagementView {
     /// the engagement use case downstream.
     #[validate(length(min = 1, max = 1_000))]
     pub scopes: Vec<String>,
+    /// Optional scan-intensity ceiling. Absent ⇒ `safe_interactive`.
+    /// `active_exploit` / `red_team` engagements can be created but cannot
+    /// be activated until the dual-approval ledger is satisfied.
+    #[serde(default)]
+    pub max_intensity: Option<EngagementIntensityView>,
 }
 
 /// Engagement projection on the wire.
@@ -36,6 +67,10 @@ pub struct EngagementView {
     pub scopes: Vec<String>,
     /// State machine state (e.g. `draft`, `active`, `closed`).
     pub status: String,
+    /// Scan-intensity ceiling. Optional on the wire for backward
+    /// compatibility with clients that predate the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_intensity: Option<EngagementIntensityView>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
     /// RFC 3339 UTC last update timestamp.
@@ -97,8 +132,43 @@ mod tests {
             name: "ok".into(),
             description: None,
             scopes: vec![],
+            max_intensity: None,
         };
         assert!(v.validate().is_err());
+    }
+
+    #[test]
+    fn create_engagement_max_intensity_is_optional() {
+        let v: CreateEngagementView =
+            serde_json::from_str(r#"{"name":"n","scopes":["example.com"]}"#).unwrap();
+        assert!(v.max_intensity.is_none());
+    }
+
+    #[test]
+    fn create_engagement_parses_every_intensity_wire_name() {
+        for (wire, want) in [
+            ("theoretical", EngagementIntensityView::Theoretical),
+            (
+                "passive_validation",
+                EngagementIntensityView::PassiveValidation,
+            ),
+            ("safe_interactive", EngagementIntensityView::SafeInteractive),
+            ("active_exploit", EngagementIntensityView::ActiveExploit),
+            ("red_team", EngagementIntensityView::RedTeam),
+        ] {
+            let body =
+                format!(r#"{{"name":"n","scopes":["example.com"],"max_intensity":"{wire}"}}"#);
+            let v: CreateEngagementView = serde_json::from_str(&body).unwrap();
+            assert_eq!(v.max_intensity, Some(want));
+        }
+    }
+
+    #[test]
+    fn create_engagement_rejects_unknown_intensity() {
+        let r = serde_json::from_str::<CreateEngagementView>(
+            r#"{"name":"n","scopes":["example.com"],"max_intensity":"nuke_from_orbit"}"#,
+        );
+        assert!(r.is_err());
     }
 
     #[test]
@@ -110,11 +180,13 @@ mod tests {
             description: None,
             scopes: vec!["10.0.0.0/24".into()],
             status: "draft".into(),
+            max_intensity: Some(EngagementIntensityView::SafeInteractive),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
         };
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["status"], "draft");
+        assert_eq!(v["max_intensity"], "safe_interactive");
     }
 
     #[test]

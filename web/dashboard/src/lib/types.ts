@@ -7,6 +7,10 @@
  * when the contract is frozen.
  */
 
+import type { EngagementIntensity } from "./engagement-intensity";
+
+export type { EngagementIntensity } from "./engagement-intensity";
+
 export type EngagementStatus =
   | "draft"
   | "scheduled"
@@ -23,6 +27,8 @@ export interface Engagement {
   description?: string;
   scopes: string[];
   status: EngagementStatus;
+  /** Scan-intensity ceiling; absent on payloads from older backends. */
+  max_intensity?: EngagementIntensity;
   created_at: string;
   updated_at: string;
 }

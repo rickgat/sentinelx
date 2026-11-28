@@ -5,6 +5,9 @@ import { ArrowLeft } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { apiGet, ApiError } from "@/lib/api-client";
+import { auth } from "@/lib/auth";
+import { intensityOption } from "@/lib/engagement-intensity";
+import { hasPermission } from "@/lib/permissions";
 import { getAccessToken } from "@/lib/server-fetch";
 import type { Engagement, EngagementStatus } from "@/lib/types";
 import { EngagementActions } from "./engagement-actions";
@@ -42,6 +45,11 @@ export default async function EngagementDetailPage({
     }
     throw err;
   }
+
+  const session = await auth();
+  const canRunPentest = hasPermission(session?.user.permissions ?? [], "pentest:run");
+  const intensity =
+    engagement.max_intensity !== undefined ? intensityOption(engagement.max_intensity) : undefined;
 
   return (
     <div className="space-y-6">
@@ -84,6 +92,19 @@ export default async function EngagementDetailPage({
                 {engagement.updated_at.slice(0, 19).replace("T", " ")}
               </dd>
             </div>
+            {intensity !== undefined ? (
+              <div>
+                <dt className="text-xs uppercase tracking-wide text-muted-foreground">
+                  Max intensity
+                </dt>
+                <dd className="mt-1 text-sm text-foreground">
+                  {intensity.label}
+                  <span className="block text-[11px] text-muted-foreground">
+                    {intensity.description}
+                  </span>
+                </dd>
+              </div>
+            ) : null}
           </dl>
 
           <div>
@@ -104,7 +125,11 @@ export default async function EngagementDetailPage({
         </CardContent>
       </Card>
 
-      <EngagementActions id={engagement.id} status={engagement.status} />
+      <EngagementActions
+        id={engagement.id}
+        status={engagement.status}
+        canRunPentest={canRunPentest}
+      />
     </div>
   );
 }

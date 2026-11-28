@@ -237,8 +237,14 @@ fn schemas_chunk_c() -> Value {
                 "name": { "type": "string" },
                 "status": { "type": "string" },
                 "scopes": { "type": "array", "items": { "type": "string" } },
+                "max_intensity": { "$ref": "#/components/schemas/EngagementIntensity" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
+        },
+        "EngagementIntensity": {
+            "type": "string",
+            "description": "Scan-intensity ceiling, least to most aggressive. active_exploit and red_team require the dual-approval gate before activation.",
+            "enum": ["theoretical", "passive_validation", "safe_interactive", "active_exploit", "red_team"]
         },
         "CreateEngagement": {
             "type": "object",
@@ -246,7 +252,12 @@ fn schemas_chunk_c() -> Value {
             "properties": {
                 "name": { "type": "string", "minLength": 1 },
                 "description": { "type": "string" },
-                "scopes": { "type": "array", "items": { "type": "string" } }
+                "scopes": { "type": "array", "items": { "type": "string" } },
+                "max_intensity": {
+                    "allOf": [{ "$ref": "#/components/schemas/EngagementIntensity" }],
+                    "default": "safe_interactive",
+                    "description": "Optional ceiling; defaults to safe_interactive. Unknown values are rejected with 400."
+                }
             }
         },
         "UpdateEngagement": {

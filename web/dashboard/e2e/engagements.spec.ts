@@ -51,6 +51,13 @@ test.describe("engagements page", () => {
     ).toBeVisible({ timeout: 5_000 });
     await expect(page.getByLabel("Name")).toBeVisible({ timeout: 5_000 });
 
+    // Intensity ceiling defaults to safe_interactive; high tiers warn that
+    // dual approval is required before activation.
+    const intensity = page.getByLabel("Max scan intensity");
+    await expect(intensity).toHaveValue("safe_interactive");
+    await intensity.selectOption("red_team");
+    await expect(page.getByText(/Requires dual approval/)).toBeVisible();
+
     // Close without submitting so the test cleans up after itself.
     await page.getByRole("button", { name: "Cancel" }).click();
     await expect(
