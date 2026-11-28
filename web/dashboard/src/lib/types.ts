@@ -29,8 +29,23 @@ export interface Engagement {
   status: EngagementStatus;
   /** Scan-intensity ceiling; absent on payloads from older backends. */
   max_intensity?: EngagementIntensity;
+  /** Subject of the principal that created the engagement (four-eyes rule). */
+  created_by?: string;
+  /** Approval ledger — one entry per approver. */
+  approvals?: EngagementApproval[];
+  /**
+   * Unique approvals required before `activate` succeeds. Absent when the
+   * ceiling is not approval-gated (single-operator activation).
+   */
+  approvals_required?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface EngagementApproval {
+  /** Approver user id (authenticated principal). */
+  approver: string;
+  approved_at: string;
 }
 
 export type Severity = "critical" | "high" | "medium" | "low" | "info";

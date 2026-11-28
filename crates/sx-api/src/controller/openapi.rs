@@ -238,7 +238,28 @@ fn schemas_chunk_c() -> Value {
                 "status": { "type": "string" },
                 "scopes": { "type": "array", "items": { "type": "string" } },
                 "max_intensity": { "$ref": "#/components/schemas/EngagementIntensity" },
+                "created_by": {
+                    "type": "string",
+                    "description": "Subject of the creating principal (absent for legacy rows)."
+                },
+                "approvals": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/EngagementApproval" }
+                },
+                "approvals_required": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "description": "Unique approvals required before activation; absent when activation is single-operator."
+                },
                 "created_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "EngagementApproval": {
+            "type": "object",
+            "required": ["approver", "approved_at"],
+            "properties": {
+                "approver": { "type": "string", "description": "Approver user id (authenticated principal)." },
+                "approved_at": { "type": "string", "format": "date-time" }
             }
         },
         "EngagementIntensity": {
@@ -265,7 +286,15 @@ fn schemas_chunk_c() -> Value {
             "properties": {
                 "name": { "type": "string" },
                 "description": { "type": "string" },
-                "scopes": { "type": "array", "items": { "type": "string" } }
+                "scopes": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Replacement scope (draft only). Clears all approvals when changed."
+                },
+                "max_intensity": {
+                    "allOf": [{ "$ref": "#/components/schemas/EngagementIntensity" }],
+                    "description": "New ceiling (draft only). Clears all approvals when changed."
+                }
             }
         },
         "Finding": {
@@ -1583,8 +1612,10 @@ fn engagement_routes() -> Vec<PathEntry> {
                 "Engagement",
                 "updateEngagement",
                 "Update engagement metadata.",
-                "Patches engagement attributes (name, description, scope set). Requires bearer \
-             token (`engagement:write`).",
+                "Patches engagement attributes (name, scope set, max_intensity). Scope and \
+             max_intensity may only change while the engagement is draft (409 otherwise) and \
+             any change clears the approval ledger. Requires bearer token \
+             (`engagement:write`).",
                 "UpdateEngagement",
                 "Engagement",
                 &[path_string("id")],
@@ -1599,6 +1630,22 @@ fn engagement_routes() -> Vec<PathEntry> {
                 "Abort an engagement.",
                 "Stops in-flight work and marks the engagement aborted. Side effect: cancels \
              queued BAS/scan tasks. Requires bearer token (`engagement:write`).",
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/engagements/{id}/approve",
+            op_action_protected(
+                "Engagement",
+                "approveEngagement",
+                "Approve a draft engagement for activation (four-eyes).",
+                "Records the caller's approval on the engagement's approval ledger; active_exploit \
+             / red_team engagements cannot activate until `approvals_required` unique approvals \
+             are on file (operator-configured, never fewer than 2). The approver is always the \
+             authenticated principal; no request body. The creator cannot approve their own \
+             engagement, each user approves once, and only draft engagements are approvable \
+             (409 otherwise). Emits an `engagement.approved` audit event. Requires bearer \
+             token (`engagement:approve`).",
             ),
         ),
         PathEntry::new(

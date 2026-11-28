@@ -24,6 +24,7 @@
 //! authoritative for the sx-engagement / discovery / monolith call-chain.
 
 use std::collections::HashSet;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use sx_core::value_object::ids::{EngagementId, TenantId, UserId};
@@ -110,6 +111,18 @@ pub struct Engagement {
     pub max_intensity: ScanIntensity,
     /// Approvals on file.
     pub approvals: Vec<EngagementApproval>,
+    /// Authenticated principal subject (JWT `sub`) that created the
+    /// engagement. Drives the four-eyes rule in
+    /// [`Engagement::record_approval`]: the creator may never approve their
+    /// own engagement.
+    ///
+    /// `None` for aggregates persisted before the field existed (the
+    /// `#[serde(default)]` keeps old JSONB rows deserialisable) and for
+    /// engagements minted by internal seeders. Such engagements are
+    /// fail-closed: [`Engagement::record_approval`] refuses approvals because
+    /// the four-eyes rule cannot be verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
     /// When the engagement record was created.
     pub created_at: OffsetDateTime,
     /// Last update timestamp.
@@ -145,9 +158,123 @@ impl Engagement {
             window,
             max_intensity,
             approvals: Vec::new(),
+            created_by: None,
             created_at: now,
             updated_at: now,
         })
+    }
+
+    /// Record the authenticated principal that created this engagement.
+    #[must_use]
+    pub fn with_created_by(mut self, subject: impl Into<String>) -> Self {
+        self.created_by = Some(subject.into());
+        self
+    }
+
+    /// `true` when `subject` is the recorded creator of this engagement.
+    ///
+    /// Subjects that parse as UUIDs are compared as UUIDs (so case /
+    /// formatting differences cannot sneak a self-approval through);
+    /// anything else is compared verbatim.
+    #[must_use]
+    pub fn is_created_by(&self, subject: &str) -> bool {
+        let Some(creator) = self.created_by.as_deref() else {
+            return false;
+        };
+        match (
+            UserId::from_str(creator.trim()),
+            UserId::from_str(subject.trim()),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => creator.trim() == subject.trim(),
+        }
+    }
+
+    /// Record a human approval under the four-eyes rules.
+    ///
+    /// Refuses (with [`EngagementError::ApprovalRejected`]) when:
+    /// - the engagement is not `Draft` (approvals only make sense before
+    ///   activation);
+    /// - the engagement has no recorded creator (four-eyes unverifiable —
+    ///   fail closed);
+    /// - `approver` is the engagement's creator (self-approval);
+    /// - `approver` already approved (one approval per user).
+    pub fn record_approval(
+        &mut self,
+        approver: UserId,
+        now: OffsetDateTime,
+    ) -> Result<(), EngagementError> {
+        if self.status != EngagementStatus::Draft {
+            return Err(EngagementError::ApprovalRejected(format!(
+                "only draft engagements can be approved (status: {})",
+                self.status
+            )));
+        }
+        if self.created_by.is_none() {
+            return Err(EngagementError::ApprovalRejected(
+                "engagement has no recorded creator, so the four-eyes rule cannot be \
+                 verified; clone it to create an attributable draft"
+                    .into(),
+            ));
+        }
+        if self.is_created_by(&approver.to_string()) {
+            return Err(EngagementError::ApprovalRejected(
+                "four-eyes rule: the engagement creator cannot approve their own engagement".into(),
+            ));
+        }
+        if self.approvals.iter().any(|a| a.approver == approver) {
+            return Err(EngagementError::ApprovalRejected(
+                "you have already approved this engagement".into(),
+            ));
+        }
+        self.approvals.push(EngagementApproval::new(approver, now));
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /// Change the authorization-relevant fields (scope and/or intensity
+    /// ceiling) of a `Draft` engagement.
+    ///
+    /// Approvals are bound to the scope + ceiling they were granted for:
+    /// when either actually changes, the approval ledger is cleared so a
+    /// re-scoped engagement cannot ride on stale approvals. Returns the
+    /// number of approvals that were discarded (`0` when nothing changed or
+    /// the ledger was already empty).
+    ///
+    /// Only `Draft` engagements may be re-scoped: changing what an
+    /// already-authorized engagement may touch would bypass the activation
+    /// gate entirely. Any other status yields
+    /// [`EngagementError::InvalidStateTransition`].
+    pub fn amend_authorization(
+        &mut self,
+        scope: Option<Vec<ScopeTarget>>,
+        max_intensity: Option<ScanIntensity>,
+        now: OffsetDateTime,
+    ) -> Result<usize, EngagementError> {
+        let scope_changes = scope.as_ref().is_some_and(|s| *s != self.scope);
+        let intensity_changes = max_intensity.is_some_and(|i| i != self.max_intensity);
+        if !scope_changes && !intensity_changes {
+            return Ok(0);
+        }
+        if self.status != EngagementStatus::Draft {
+            return Err(EngagementError::InvalidStateTransition {
+                from: self.status.to_string(),
+                to: "draft (re-scope)".into(),
+            });
+        }
+        if let Some(scope) = scope {
+            if scope.is_empty() {
+                return Err(EngagementError::invalid_input("scope must not be empty"));
+            }
+            self.scope = scope;
+        }
+        if let Some(intensity) = max_intensity {
+            self.max_intensity = intensity;
+        }
+        let cleared = self.approvals.len();
+        self.approvals.clear();
+        self.updated_at = now;
+        Ok(cleared)
     }
 
     /// Number of *unique* approvers on file.
@@ -306,5 +433,127 @@ mod tests {
         e.add_approval(EngagementApproval::new(u2, epoch()))
             .unwrap();
         assert_eq!(e.unique_approver_count(), 2);
+    }
+
+    fn attributed(creator: UserId) -> Engagement {
+        make_engagement().with_created_by(creator.to_string())
+    }
+
+    #[test]
+    fn record_approval_rejects_creator_self_approval() {
+        let creator = UserId::new();
+        let mut e = attributed(creator);
+        let r = e.record_approval(creator, epoch());
+        assert!(matches!(r, Err(EngagementError::ApprovalRejected(m)) if m.contains("four-eyes")));
+        assert!(e.approvals.is_empty());
+    }
+
+    #[test]
+    fn record_approval_self_check_is_case_insensitive_for_uuids() {
+        let creator = UserId::new();
+        let mut e = make_engagement().with_created_by(creator.to_string().to_uppercase());
+        assert!(e.record_approval(creator, epoch()).is_err());
+    }
+
+    #[test]
+    fn record_approval_rejects_duplicate_approver() {
+        let mut e = attributed(UserId::new());
+        let u = UserId::new();
+        e.record_approval(u, epoch()).unwrap();
+        let r = e.record_approval(u, epoch());
+        assert!(matches!(r, Err(EngagementError::ApprovalRejected(_))));
+        assert_eq!(e.unique_approver_count(), 1);
+    }
+
+    #[test]
+    fn record_approval_rejects_non_draft() {
+        for status in [
+            EngagementStatus::Active,
+            EngagementStatus::Paused,
+            EngagementStatus::Completed,
+            EngagementStatus::Aborted,
+        ] {
+            let mut e = attributed(UserId::new());
+            e.status = status;
+            assert!(matches!(
+                e.record_approval(UserId::new(), epoch()),
+                Err(EngagementError::ApprovalRejected(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn record_approval_fails_closed_without_creator() {
+        let mut e = make_engagement();
+        assert!(e.created_by.is_none());
+        assert!(matches!(
+            e.record_approval(UserId::new(), epoch()),
+            Err(EngagementError::ApprovalRejected(_))
+        ));
+    }
+
+    #[test]
+    fn amend_authorization_clears_approvals_on_scope_change() {
+        let mut e = attributed(UserId::new());
+        e.record_approval(UserId::new(), epoch()).unwrap();
+        let cleared = e
+            .amend_authorization(
+                Some(vec![ScopeTarget::Domain("other.example".into())]),
+                None,
+                epoch(),
+            )
+            .unwrap();
+        assert_eq!(cleared, 1);
+        assert!(e.approvals.is_empty());
+    }
+
+    #[test]
+    fn amend_authorization_clears_approvals_on_intensity_change() {
+        let mut e = attributed(UserId::new());
+        e.record_approval(UserId::new(), epoch()).unwrap();
+        let cleared = e
+            .amend_authorization(None, Some(ScanIntensity::RedTeam), epoch())
+            .unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(e.max_intensity, ScanIntensity::RedTeam);
+        assert!(e.approvals.is_empty());
+    }
+
+    #[test]
+    fn amend_authorization_noop_keeps_approvals() {
+        let mut e = attributed(UserId::new());
+        e.record_approval(UserId::new(), epoch()).unwrap();
+        let same_scope = e.scope.clone();
+        let same_intensity = e.max_intensity;
+        let cleared = e
+            .amend_authorization(Some(same_scope), Some(same_intensity), epoch())
+            .unwrap();
+        assert_eq!(cleared, 0);
+        assert_eq!(e.approvals.len(), 1);
+    }
+
+    #[test]
+    fn amend_authorization_rejects_non_draft_and_empty_scope() {
+        let mut e = attributed(UserId::new());
+        assert!(e.amend_authorization(Some(vec![]), None, epoch()).is_err());
+        e.status = EngagementStatus::Active;
+        assert!(matches!(
+            e.amend_authorization(None, Some(ScanIntensity::RedTeam), epoch()),
+            Err(EngagementError::InvalidStateTransition { .. })
+        ));
+        assert_eq!(e.max_intensity, ScanIntensity::SafeInteractive);
+    }
+
+    #[test]
+    fn legacy_json_without_created_by_deserialises() {
+        let e = make_engagement();
+        let mut v = serde_json::to_value(&e).unwrap();
+        assert!(v.get("created_by").is_none());
+        v.as_object_mut().unwrap().remove("created_by");
+        let back: Engagement = serde_json::from_value(v).unwrap();
+        assert_eq!(back.created_by, None);
+        let attributed = e.with_created_by("abc");
+        let v = serde_json::to_value(&attributed).unwrap();
+        assert_eq!(v["created_by"], "abc");
     }
 }

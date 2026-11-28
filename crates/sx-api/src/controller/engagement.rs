@@ -29,9 +29,11 @@ pub async fn create(
 ) -> Result<impl IntoResponse, ApiError> {
     // OpenAPI documents this endpoint as requiring `engagement:write`.
     require_permission(&user, "engagement:write")?;
+    // The creator is the authenticated principal — recorded for the
+    // four-eyes approval rule (see `approve`).
     let e = state
         .engagements
-        .create(&scope.tenant_id, req)
+        .create(&scope.tenant_id, &user.claims.sub, req)
         .await
         .map_err(map_engagement)?;
     Ok((StatusCode::CREATED, Json(ApiResponse::ok(e))))
@@ -84,7 +86,7 @@ pub async fn update(
     require_permission(&user, "engagement:write")?;
     let e = state
         .engagements
-        .update(&scope.tenant_id, &id, req)
+        .update(&scope.tenant_id, &id, &user.claims.sub, req)
         .await
         .map_err(map_engagement)?;
     Ok(Json(ApiResponse::ok(e)))
@@ -182,6 +184,38 @@ pub async fn complete(
     Ok(Json(ApiResponse::ok(e)))
 }
 
+/// Permission required to approve an engagement for activation.
+///
+/// Deliberately distinct from `engagement:write` (create / patch) and
+/// `engagements:transition` (activate / pause / …): the four-eyes control
+/// only works if approving is a separately grantable capability.
+pub const APPROVE_PERMISSION: &str = "engagement:approve";
+
+/// `POST /v1/engagements/{id}/approve` — record the caller's approval of a
+/// `Draft` engagement (dual-approval ledger for `active_exploit` /
+/// `red_team` ceilings).
+///
+/// Requires [`APPROVE_PERMISSION`]. The approver identity is ALWAYS the
+/// authenticated principal (`sub` claim) — the endpoint takes no body, so
+/// a caller can never approve on someone else's behalf. Four-eyes rules
+/// (creator cannot self-approve, one approval per user, draft only) are
+/// enforced by the adapter / domain and surface as `409 Conflict`; another
+/// tenant's engagement is `404`.
+pub async fn approve(
+    State(state): State<AppState>,
+    scope: TenantScope,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<EngagementView>>, ApiError> {
+    require_permission(&user, APPROVE_PERMISSION)?;
+    let e = state
+        .engagement_transitions
+        .approve(&scope.tenant_id, &id, &user.claims.sub)
+        .await
+        .map_err(map_engagement)?;
+    Ok(Json(ApiResponse::ok(e)))
+}
+
 /// `POST /v1/engagements/{id}/clone` — create a fresh `Draft` engagement
 /// that inherits its scope + window-duration from the source.
 ///
@@ -201,7 +235,7 @@ pub async fn clone_engagement(
     require_permission(&user, "engagements:write")?;
     let e = state
         .engagement_clone
-        .clone_engagement(&scope.tenant_id, &id, req)
+        .clone_engagement(&scope.tenant_id, &id, &user.claims.sub, req)
         .await
         .map_err(map_engagement)?;
     Ok((StatusCode::CREATED, Json(ApiResponse::ok(e))))
@@ -277,6 +311,17 @@ mod tests {
     fn wildcard_action_allowed() {
         let u = user(vec!["engagements:*"]);
         assert!(require_permission(&u, "engagements:transition").is_ok());
+    }
+
+    #[test]
+    fn approve_permission_is_distinct_from_write_and_transition() {
+        let u = user(vec!["engagement:write", "engagements:transition"]);
+        assert!(matches!(
+            require_permission(&u, APPROVE_PERMISSION),
+            Err(ApiError::Forbidden)
+        ));
+        let u = user(vec![APPROVE_PERMISSION]);
+        assert!(require_permission(&u, APPROVE_PERMISSION).is_ok());
     }
 
     #[test]

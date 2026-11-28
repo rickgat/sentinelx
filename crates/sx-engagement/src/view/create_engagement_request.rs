@@ -22,4 +22,8 @@ pub struct CreateEngagementRequest {
     pub window_end: OffsetDateTime,
     /// Intensity ceiling.
     pub max_intensity: ScanIntensity,
+    /// Authenticated principal subject creating the engagement (JWT
+    /// `sub`). Recorded on the aggregate for the four-eyes approval rule.
+    #[serde(default)]
+    pub created_by: Option<String>,
 }

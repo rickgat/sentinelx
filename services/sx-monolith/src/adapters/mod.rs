@@ -262,15 +262,35 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
             Some(mem),
         )
     };
-    let engagement_bundle = engagement::build(external_kill_switch, Arc::clone(&engagement_repo));
+    // Audit query/replay store — built ahead of the engagement bundle so
+    // approval-ledger events (four-eyes approvals, re-scopes that clear
+    // approvals) land on the shared hash-chained sx-audit trail.
+    let audit_query_bundle = audit_query::build(
+        postgres_bundle
+            .as_ref()
+            .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
+    );
+    // Activation approval thresholds come from the operator's
+    // `engagement` config (floor of 2 for active_exploit / red_team).
+    let activation_gate = engagement::ActivationGate::from_config(&settings.engagement);
+    let engagement_bundle = engagement::build(
+        external_kill_switch,
+        Arc::clone(&engagement_repo),
+        activation_gate,
+        engagement::EngagementAudit::new(Some(Arc::new(
+            sx_audit::prelude::RecordAuditEventUseCase::new(Arc::clone(&audit_query_bundle.sink)),
+        ))),
+    );
 
     // --- Engagement clone adapter ---------------------------------------
     // Shares the same in-memory engagement repository handle the service
     // + transition adapters drive so the clone-side reads the canonical
     // row and writes the new draft into the same store the read-side
     // iterates.
-    let engagement_clone_bundle =
-        engagement_clone::EngagementCloneBundle::build(Arc::clone(&engagement_bundle.repo));
+    let engagement_clone_bundle = engagement_clone::EngagementCloneBundle::build(
+        Arc::clone(&engagement_bundle.repo),
+        activation_gate,
+    );
 
     // --- Repositories ----------------------------------------------------
     // Hydrated before the risk adapter so the engagement-aggregate flow
@@ -570,11 +590,7 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
 
     // --- IAM roles, asset writes, tenant writes, audit query (built before seed move) --
     let roles_bundle = roles::build();
-    let audit_query_bundle = audit_query::build(
-        postgres_bundle
-            .as_ref()
-            .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
-    );
+    // (audit_query_bundle is built above, ahead of the engagement bundle.)
     // P1-004 — automated compliance-evidence collector adapter (PRG-01).
     // The audit-chain integrity collector verifies the tenant's append-only
     // chain for real via the shared audit sink; the remaining collectors

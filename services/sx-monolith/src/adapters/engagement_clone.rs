@@ -15,6 +15,9 @@
 //!   window has already expired.
 //! - `max_intensity` is preserved.
 //! - `status` is always `Draft` — fresh aggregate, fresh approval ledger.
+//!   Approvals are never copied: they were granted for the source.
+//! - `created_by` is the principal performing the clone (not the source's
+//!   creator), so the four-eyes rule applies to whoever cloned it.
 //! - When `req.new_name` is supplied the clone uses it as the name (the
 //!   HTTP surface enforces `1..=200` chars). When `None`, the adapter
 //!   mints the default `"{source.name} (clone)"`.
@@ -49,11 +52,13 @@ use async_trait::async_trait;
 use sx_api::port::{EngagementClonePort, EngagementPortError};
 use sx_api::view::engagement_view::{CloneEngagementRequest, EngagementView};
 use sx_core::value_object::ids::{EngagementId, TenantId};
-use sx_engagement::model::engagement::{Engagement, EngagementStatus};
+use sx_engagement::model::engagement::Engagement;
 use sx_engagement::model::window::TimeWindow;
 use sx_engagement::port::EngagementRepository;
 use sx_engagement::EngagementError;
 use time::OffsetDateTime;
+
+use crate::adapters::engagement::{to_view, ActivationGate};
 
 // Concrete repo is used only by the tests (seed_one + direct find_by_id);
 // the production clone path operates through the EngagementRepository trait.
@@ -73,8 +78,8 @@ impl EngagementCloneBundle {
     /// [`crate::adapters::engagement::EngagementBundle::repo`] so the
     /// clone-side adapter sees the same rows the read / transition
     /// adapters do.
-    pub(crate) fn build(repo: Arc<dyn EngagementRepository>) -> Self {
-        let adapter = InMemoryEngagementCloneAdapter { repo };
+    pub(crate) fn build(repo: Arc<dyn EngagementRepository>, gate: ActivationGate) -> Self {
+        let adapter = InMemoryEngagementCloneAdapter { repo, gate };
         Self {
             clone_port: Arc::new(adapter),
         }
@@ -85,6 +90,7 @@ impl EngagementCloneBundle {
 /// [`InMemoryEngagementRepository`].
 struct InMemoryEngagementCloneAdapter {
     repo: Arc<dyn EngagementRepository>,
+    gate: ActivationGate,
 }
 
 #[async_trait]
@@ -94,6 +100,7 @@ impl EngagementClonePort for InMemoryEngagementCloneAdapter {
         &self,
         tenant_id: &str,
         source_id: &str,
+        actor: &str,
         req: CloneEngagementRequest,
     ) -> Result<EngagementView, EngagementPortError> {
         let tenant = parse_tenant(tenant_id)?;
@@ -114,7 +121,7 @@ impl EngagementClonePort for InMemoryEngagementCloneAdapter {
             .as_ref()
             .map_or_else(|| format!("{} (clone)", source.name), Clone::clone);
 
-        let clone = Engagement::new_draft(
+        let mut clone = Engagement::new_draft(
             EngagementId::new(),
             tenant,
             new_name,
@@ -124,9 +131,10 @@ impl EngagementClonePort for InMemoryEngagementCloneAdapter {
             now,
         )
         .map_err(domain_err)?;
+        clone.created_by = Some(actor.trim().to_owned()).filter(|a| !a.is_empty());
 
         self.repo.create(&clone).await.map_err(domain_err)?;
-        Ok(to_view(&clone))
+        Ok(to_view(&clone, None, &self.gate))
     }
 }
 
@@ -153,44 +161,6 @@ fn domain_err(e: EngagementError) -> EngagementPortError {
     }
 }
 
-fn to_view(e: &Engagement) -> EngagementView {
-    EngagementView {
-        id: e.id.to_string(),
-        tenant_id: e.tenant_id.to_string(),
-        name: e.name.clone(),
-        description: None,
-        scopes: e.scope.iter().map(scope_to_string).collect(),
-        status: status_to_string(e.status).to_owned(),
-        max_intensity: Some(crate::adapters::engagement::intensity_to_view(
-            e.max_intensity,
-        )),
-        created_at: e.created_at.to_string(),
-        updated_at: e.updated_at.to_string(),
-    }
-}
-
-fn scope_to_string(t: &sx_engagement::model::scope_target::ScopeTarget) -> String {
-    use sx_engagement::model::scope_target::ScopeTarget;
-    match t {
-        ScopeTarget::Cidr(net) => net.to_string(),
-        ScopeTarget::IpV4(ip) => ip.to_string(),
-        ScopeTarget::IpV6(ip) => ip.to_string(),
-        ScopeTarget::Domain(d) => d.clone(),
-        ScopeTarget::Url(u) => u.to_string(),
-        ScopeTarget::Arn(a) | ScopeTarget::RepoUrl(a) => a.clone(),
-    }
-}
-
-const fn status_to_string(s: EngagementStatus) -> &'static str {
-    match s {
-        EngagementStatus::Draft => "draft",
-        EngagementStatus::Active => "active",
-        EngagementStatus::Paused => "paused",
-        EngagementStatus::Completed => "completed",
-        EngagementStatus::Aborted => "aborted",
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -208,6 +178,9 @@ mod tests {
             uuid::Uuid::parse_str("e0000001-0000-0000-0000-000000000000").unwrap(),
         )
     }
+
+    /// Principal performing the clone in these tests.
+    const ACTOR: &str = "0190f5c4-0000-7000-8000-0000000000aa";
 
     fn sample_window_duration() -> Duration {
         Duration::hours(7)
@@ -241,6 +214,7 @@ mod tests {
         repo.seed_one(seeded_source());
         let adapter = InMemoryEngagementCloneAdapter {
             repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
+            gate: ActivationGate::default(),
         };
         (
             adapter,
@@ -254,7 +228,12 @@ mod tests {
     async fn clone_assigns_fresh_uuid() {
         let (adapter, _repo, tenant, source_id) = fixture();
         let view = adapter
-            .clone_engagement(&tenant, &source_id, CloneEngagementRequest::default())
+            .clone_engagement(
+                &tenant,
+                &source_id,
+                ACTOR,
+                CloneEngagementRequest::default(),
+            )
             .await
             .expect("clone succeeds");
         assert_ne!(view.id, source_id, "clone must mint a fresh uuid");
@@ -264,7 +243,12 @@ mod tests {
     async fn clone_lands_in_draft_status() {
         let (adapter, _repo, tenant, source_id) = fixture();
         let view = adapter
-            .clone_engagement(&tenant, &source_id, CloneEngagementRequest::default())
+            .clone_engagement(
+                &tenant,
+                &source_id,
+                ACTOR,
+                CloneEngagementRequest::default(),
+            )
             .await
             .unwrap();
         assert_eq!(view.status, "draft");
@@ -274,7 +258,12 @@ mod tests {
     async fn clone_copies_scope_verbatim() {
         let (adapter, _repo, tenant, source_id) = fixture();
         let view = adapter
-            .clone_engagement(&tenant, &source_id, CloneEngagementRequest::default())
+            .clone_engagement(
+                &tenant,
+                &source_id,
+                ACTOR,
+                CloneEngagementRequest::default(),
+            )
             .await
             .unwrap();
         let mut got = view.scopes;
@@ -288,7 +277,12 @@ mod tests {
     async fn clone_preserves_window_duration() {
         let (adapter, repo, tenant, source_id) = fixture();
         let view = adapter
-            .clone_engagement(&tenant, &source_id, CloneEngagementRequest::default())
+            .clone_engagement(
+                &tenant,
+                &source_id,
+                ACTOR,
+                CloneEngagementRequest::default(),
+            )
             .await
             .unwrap();
         // Look up the persisted aggregate so we can compute the
@@ -315,7 +309,12 @@ mod tests {
     async fn clone_defaults_name_to_source_plus_clone_marker() {
         let (adapter, _repo, tenant, source_id) = fixture();
         let view = adapter
-            .clone_engagement(&tenant, &source_id, CloneEngagementRequest::default())
+            .clone_engagement(
+                &tenant,
+                &source_id,
+                ACTOR,
+                CloneEngagementRequest::default(),
+            )
             .await
             .unwrap();
         assert_eq!(view.name, "Pentest Alpha (clone)");
@@ -328,6 +327,7 @@ mod tests {
             .clone_engagement(
                 &tenant,
                 &source_id,
+                ACTOR,
                 CloneEngagementRequest {
                     new_name: Some("Renamed Engagement".into()),
                 },
@@ -342,11 +342,13 @@ mod tests {
         let repo = Arc::new(InMemoryEngagementRepository::default());
         let adapter = InMemoryEngagementCloneAdapter {
             repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
+            gate: ActivationGate::default(),
         };
         let err = adapter
             .clone_engagement(
                 &fixed_tenant().to_string(),
                 &fixed_source_id().to_string(),
+                ACTOR,
                 CloneEngagementRequest::default(),
             )
             .await
@@ -358,7 +360,12 @@ mod tests {
     async fn clone_invalid_tenant_uuid_is_invalid() {
         let (adapter, _repo, _, source_id) = fixture();
         let err = adapter
-            .clone_engagement("not-a-uuid", &source_id, CloneEngagementRequest::default())
+            .clone_engagement(
+                "not-a-uuid",
+                &source_id,
+                ACTOR,
+                CloneEngagementRequest::default(),
+            )
             .await
             .expect_err("bad tenant must error");
         assert!(matches!(err, EngagementPortError::Invalid(_)));
@@ -368,9 +375,42 @@ mod tests {
     async fn clone_invalid_source_uuid_is_invalid() {
         let (adapter, _repo, tenant, _) = fixture();
         let err = adapter
-            .clone_engagement(&tenant, "not-a-uuid", CloneEngagementRequest::default())
+            .clone_engagement(
+                &tenant,
+                "not-a-uuid",
+                ACTOR,
+                CloneEngagementRequest::default(),
+            )
             .await
             .expect_err("bad source uuid must error");
         assert!(matches!(err, EngagementPortError::Invalid(_)));
+    }
+
+    #[tokio::test]
+    async fn clone_records_cloner_as_creator_and_drops_approvals() {
+        use sx_core::value_object::ids::UserId;
+        let repo = Arc::new(InMemoryEngagementRepository::default());
+        let mut source = seeded_source().with_created_by("original-author");
+        source.max_intensity = ScanIntensity::ActiveExploit;
+        source
+            .record_approval(UserId::new(), OffsetDateTime::UNIX_EPOCH)
+            .unwrap();
+        repo.seed_one(source);
+        let adapter = InMemoryEngagementCloneAdapter {
+            repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
+            gate: ActivationGate::default(),
+        };
+        let view = adapter
+            .clone_engagement(
+                &fixed_tenant().to_string(),
+                &fixed_source_id().to_string(),
+                ACTOR,
+                CloneEngagementRequest::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(view.created_by.as_deref(), Some(ACTOR));
+        assert!(view.approvals.is_empty(), "approvals are never cloned");
+        assert_eq!(view.approvals_required, Some(2));
     }
 }

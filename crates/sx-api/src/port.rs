@@ -188,9 +188,14 @@ pub trait LogoutPort: Send + Sync {
 #[async_trait]
 pub trait EngagementServicePort: Send + Sync {
     /// Create a new engagement bound to `tenant_id`.
+    ///
+    /// `actor` is the authenticated principal's subject (JWT `sub`); the
+    /// adapter records it as the engagement creator so the four-eyes
+    /// approval rule can refuse a self-approval.
     async fn create(
         &self,
         tenant_id: &str,
+        actor: &str,
         req: CreateEngagementView,
     ) -> Result<EngagementView, EngagementPortError>;
 
@@ -206,10 +211,16 @@ pub trait EngagementServicePort: Send + Sync {
     async fn get(&self, tenant_id: &str, id: &str) -> Result<EngagementView, EngagementPortError>;
 
     /// Patch an engagement.
+    ///
+    /// Changing `scopes` or `max_intensity` is allowed only while the
+    /// engagement is `Draft` and discards every approval on file. `actor`
+    /// is the authenticated principal's subject (recorded on the audit
+    /// event for a re-scope).
     async fn update(
         &self,
         tenant_id: &str,
         id: &str,
+        actor: &str,
         req: UpdateEngagementView,
     ) -> Result<EngagementView, EngagementPortError>;
 }
@@ -1454,6 +1465,25 @@ pub trait EngagementTransitionPort: Send + Sync {
         tenant_id: &str,
         engagement_id: &str,
     ) -> Result<EngagementView, EngagementPortError>;
+
+    /// Record an approval of a `Draft` engagement by `approver`.
+    ///
+    /// `approver` MUST be the authenticated principal's subject (JWT
+    /// `sub`) — never a value taken from the request body. Four-eyes
+    /// rules: the engagement creator cannot approve their own engagement,
+    /// and each user approves at most once.
+    ///
+    /// Errors: missing engagement (including another tenant's) ->
+    /// [`EngagementPortError::NotFound`]; non-human / non-UUID principal ->
+    /// [`EngagementPortError::Forbidden`]; self-approval, duplicate
+    /// approval or a non-`Draft` engagement ->
+    /// [`EngagementPortError::Conflict`] with a descriptive message.
+    async fn approve(
+        &self,
+        tenant_id: &str,
+        engagement_id: &str,
+        approver: &str,
+    ) -> Result<EngagementView, EngagementPortError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1882,10 +1912,14 @@ pub trait EngagementClonePort: Send + Sync {
     /// Returns the freshly-minted `Draft` projection. Method is named
     /// `clone_engagement` rather than `clone` to avoid collision with
     /// [`std::clone::Clone::clone`].
+    ///
+    /// `actor` is the authenticated principal's subject; it is recorded as
+    /// the clone's creator (four-eyes approval rule).
     async fn clone_engagement(
         &self,
         tenant_id: &str,
         source_id: &str,
+        actor: &str,
         req: CloneEngagementRequest,
     ) -> Result<EngagementView, EngagementPortError>;
 }

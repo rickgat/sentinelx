@@ -252,6 +252,10 @@ pub fn build_router_with_cors(state: AppState, cors_cfg: &CorsConfig) -> Router 
             post(controller::engagement::activate),
         )
         .route(
+            "/v1/engagements/:id/approve",
+            post(controller::engagement::approve),
+        )
+        .route(
             "/v1/engagements/:id/pause",
             post(controller::engagement::pause),
         )
@@ -929,6 +933,7 @@ mod tests {
         async fn create(
             &self,
             _t: &str,
+            _a: &str,
             _r: CreateEngagementView,
         ) -> Result<EngagementView, EngagementPortError> {
             Err(EngagementPortError::Internal("stub".into()))
@@ -948,6 +953,7 @@ mod tests {
             &self,
             _t: &str,
             _i: &str,
+            _a: &str,
             _r: UpdateEngagementView,
         ) -> Result<EngagementView, EngagementPortError> {
             Err(EngagementPortError::NotFound)
@@ -1762,6 +1768,15 @@ mod tests {
         {
             Err(crate::port::EngagementPortError::NotFound)
         }
+        async fn approve(
+            &self,
+            _t: &str,
+            _i: &str,
+            _a: &str,
+        ) -> Result<crate::view::engagement_view::EngagementView, crate::port::EngagementPortError>
+        {
+            Err(crate::port::EngagementPortError::NotFound)
+        }
     }
 
     struct StubEngagementClone;
@@ -1771,6 +1786,7 @@ mod tests {
             &self,
             _t: &str,
             _s: &str,
+            _a: &str,
             _r: crate::view::engagement_view::CloneEngagementRequest,
         ) -> Result<crate::view::engagement_view::EngagementView, crate::port::EngagementPortError>
         {
@@ -4400,15 +4416,18 @@ mod tests {
     #[derive(Default)]
     struct RecordingEngagements {
         calls: std::sync::Mutex<Vec<Option<crate::view::engagement_view::EngagementIntensityView>>>,
+        actors: std::sync::Mutex<Vec<String>>,
     }
     #[async_trait]
     impl EngagementServicePort for RecordingEngagements {
         async fn create(
             &self,
             t: &str,
+            actor: &str,
             r: CreateEngagementView,
         ) -> Result<EngagementView, EngagementPortError> {
             self.calls.lock().unwrap().push(r.max_intensity);
+            self.actors.lock().unwrap().push(actor.to_owned());
             Ok(EngagementView {
                 id: "00000000-0000-0000-0000-000000000001".into(),
                 tenant_id: t.to_owned(),
@@ -4419,6 +4438,9 @@ mod tests {
                 max_intensity: Some(r.max_intensity.unwrap_or(
                     crate::view::engagement_view::EngagementIntensityView::SafeInteractive,
                 )),
+                created_by: Some(actor.to_owned()),
+                approvals: vec![],
+                approvals_required: None,
                 created_at: "2026-01-01T00:00:00Z".into(),
                 updated_at: "2026-01-01T00:00:00Z".into(),
             })
@@ -4438,6 +4460,7 @@ mod tests {
             &self,
             _t: &str,
             _i: &str,
+            _a: &str,
             _r: UpdateEngagementView,
         ) -> Result<EngagementView, EngagementPortError> {
             Err(EngagementPortError::NotFound)
@@ -4480,6 +4503,9 @@ mod tests {
             stub.calls.lock().unwrap().as_slice(),
             &[Some(EngagementIntensityView::ActiveExploit)]
         );
+        // Creator identity comes from the authenticated principal.
+        assert_eq!(stub.actors.lock().unwrap().as_slice(), &["u".to_owned()]);
+        assert_eq!(v["data"]["created_by"], "u");
     }
 
     #[tokio::test]
@@ -4504,5 +4530,193 @@ mod tests {
             stub.calls.lock().unwrap().is_empty(),
             "invalid intensity must be rejected before reaching the port"
         );
+    }
+    // -----------------------------------------------------------------
+    // POST /v1/engagements/:id/approve — four-eyes approval endpoint
+    // -----------------------------------------------------------------
+
+    /// Records every `approve` call (tenant, engagement, approver) and
+    /// answers with a canned outcome.
+    struct RecordingApprovals {
+        calls: std::sync::Mutex<Vec<(String, String, String)>>,
+        outcome: Result<(), EngagementPortError>,
+    }
+    impl RecordingApprovals {
+        fn ok() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                outcome: Ok(()),
+            }
+        }
+        fn failing(e: EngagementPortError) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                outcome: Err(e),
+            }
+        }
+    }
+    #[async_trait]
+    impl crate::port::EngagementTransitionPort for RecordingApprovals {
+        async fn activate(
+            &self,
+            _t: &str,
+            _i: &str,
+        ) -> Result<EngagementView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn pause(&self, _t: &str, _i: &str) -> Result<EngagementView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn resume(&self, _t: &str, _i: &str) -> Result<EngagementView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn abort(
+            &self,
+            _t: &str,
+            _i: &str,
+            _r: &str,
+        ) -> Result<EngagementView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn complete(
+            &self,
+            _t: &str,
+            _i: &str,
+        ) -> Result<EngagementView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn approve(
+            &self,
+            t: &str,
+            i: &str,
+            approver: &str,
+        ) -> Result<EngagementView, EngagementPortError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((t.to_owned(), i.to_owned(), approver.to_owned()));
+            self.outcome.clone()?;
+            Ok(EngagementView {
+                id: i.to_owned(),
+                tenant_id: t.to_owned(),
+                name: "q4".into(),
+                description: None,
+                scopes: vec!["example.com".into()],
+                status: "draft".into(),
+                max_intensity: Some(
+                    crate::view::engagement_view::EngagementIntensityView::ActiveExploit,
+                ),
+                created_by: Some("creator".into()),
+                approvals: vec![crate::view::engagement_view::EngagementApprovalView {
+                    approver: approver.to_owned(),
+                    approved_at: "2026-01-01T00:00:00Z".into(),
+                }],
+                approvals_required: Some(2),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            })
+        }
+    }
+
+    async fn post_approve(
+        stub: &Arc<RecordingApprovals>,
+        perms: &[&str],
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut state = make_state_with_perms(perms);
+        state.engagement_transitions =
+            Arc::clone(stub) as Arc<dyn crate::port::EngagementTransitionPort>;
+        let router = build_router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/engagements/e0000001-0000-0000-0000-000000000000/approve")
+            .header("authorization", "Bearer x")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let v = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, v)
+    }
+
+    #[tokio::test]
+    async fn approve_engagement_uses_principal_as_approver() {
+        let stub = Arc::new(RecordingApprovals::ok());
+        // A body naming someone else must be ignored: the approver is the
+        // authenticated principal (`sub` = "u" in the stub validator).
+        let (status, v) = post_approve(
+            &stub,
+            &["engagement:approve"],
+            r#"{"approver":"someone-else"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let calls = stub.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "e0000001-0000-0000-0000-000000000000");
+        assert_eq!(calls[0].2, "u");
+        assert_eq!(v["data"]["approvals"][0]["approver"], "u");
+        assert_eq!(v["data"]["approvals_required"], 2);
+    }
+
+    #[tokio::test]
+    async fn approve_engagement_without_approve_permission_is_forbidden() {
+        // Neither write nor transition rights imply the approve right.
+        let stub = Arc::new(RecordingApprovals::ok());
+        let (status, _) = post_approve(
+            &stub,
+            &[
+                "engagement:write",
+                "engagement:read",
+                "engagements:transition",
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            stub.calls.lock().unwrap().is_empty(),
+            "permission check must run before the port is reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn approve_engagement_requires_authentication() {
+        let stub = Arc::new(RecordingApprovals::ok());
+        let mut state = make_state(false);
+        state.engagement_transitions =
+            Arc::clone(&stub) as Arc<dyn crate::port::EngagementTransitionPort>;
+        let router = build_router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/engagements/e0000001-0000-0000-0000-000000000000/approve")
+            .header("authorization", "Bearer x")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn approve_engagement_maps_four_eyes_conflict_to_409() {
+        let stub = Arc::new(RecordingApprovals::failing(EngagementPortError::Conflict(
+            "four-eyes rule: the engagement creator cannot approve their own engagement".into(),
+        )));
+        let (status, v) = post_approve(&stub, &["engagement:approve"], "").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("four-eyes"));
+    }
+
+    #[tokio::test]
+    async fn approve_engagement_missing_or_foreign_tenant_is_404() {
+        let stub = Arc::new(RecordingApprovals::failing(EngagementPortError::NotFound));
+        let (status, _) = post_approve(&stub, &["engagement:approve"], "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
