@@ -974,7 +974,14 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     // P2-013 — API DAST (Postman collection replay). Owns a dedicated
     // long-lived no-redirect client (a followed 3xx could carry the
     // bearer off-origin) and pins every replay to the base URL origin.
-    let api_dast_bundle = api_dast::build()?;
+    // The standalone endpoint is engagement-gated exactly like the pentest
+    // `dast_api` phase: base_url must be authorised by the caller-named
+    // engagement (kill switch, status, RoE window, denylist, ceiling, scope).
+    let api_dast_bundle = api_dast::build(Arc::new(pentest::EngagementDastAuthorizer::new(
+        Arc::clone(&engagement_bundle.repo),
+        Arc::clone(&engagement_bundle.kill_switch_concrete),
+        &settings.engagement,
+    )))?;
     // P3-006 — Threat-hunting KQL/SPL-like query surface. The bundle
     // installs a `NullExecutor` until the shared ClickHouse HTTP client
     // is plumbed through; the parser + compiler + audit pipeline is

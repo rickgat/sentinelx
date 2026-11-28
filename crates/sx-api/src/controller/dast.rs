@@ -5,6 +5,11 @@
 //! * `POST /v1/discovery/dast/scan` — multipart upload carrying:
 //!   - `postman` (alias `collection`): Postman v2.1 JSON bytes.
 //!   - `base_url` (alias `target` / `base-url`): target API base URL.
+//!   - `engagement_id` (alias `engagement`): **required** — the
+//!     engagement whose Rules of Engagement must authorise `base_url`
+//!     (active status, RoE window, scope, denylist, intensity ceiling,
+//!     kill switch). An unauthorised target is refused (422) before any
+//!     request is sent.
 //!   - `bearer` (alias `token` / `authorization`): optional bearer
 //!     credential. **Never logged.**
 //!   - `idor_probe_ids` (alias `probe_ids`): optional comma-separated
@@ -36,7 +41,7 @@ use sx_iam::domain::Permission;
 use crate::controller::scan::map_scan_target_error;
 use crate::error::ApiError;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::port::ApiDastPortError;
+use crate::port::{ApiDastPortError, ApiDastScope};
 use crate::state::AppState;
 use crate::view::api_dast_view::{ApiDastListResponse, ApiDastScanResponse};
 use crate::view::envelope::ApiResponse;
@@ -62,6 +67,7 @@ pub async fn scan(
     require_permission(&user, "scan:write")?;
     let mut collection: Option<Vec<u8>> = None;
     let mut base_url: Option<String> = None;
+    let mut engagement_id: Option<String> = None;
     let mut bearer: Option<SecretString> = None;
     let mut probe_ids: Vec<String> = Vec::new();
 
@@ -94,6 +100,16 @@ pub async fn scan(
                     .trim()
                     .to_owned();
                 base_url = Some(s);
+            }
+            "engagement_id" | "engagement" => {
+                if bytes.len() > MAX_TEXT_FIELD_BYTES {
+                    return Err(ApiError::BadRequest("engagement_id field too large".into()));
+                }
+                let s = std::str::from_utf8(&bytes)
+                    .map_err(|_| ApiError::BadRequest("engagement_id must be utf-8".into()))?
+                    .trim()
+                    .to_owned();
+                engagement_id = Some(s);
             }
             "bearer" | "token" | "authorization" => {
                 if bytes.len() > MAX_TEXT_FIELD_BYTES {
@@ -139,6 +155,18 @@ pub async fn scan(
         return Err(ApiError::BadRequest("base_url field is empty".into()));
     }
 
+    // Rules of Engagement: an authenticated DAST replay (bearer + IDOR
+    // probes) is active testing, so it must run under an engagement that
+    // authorises the target. The port enforces the gate; the id is
+    // mandatory here so no request can bypass it.
+    let engagement_id = engagement_id
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("engagement_id field is required".into()))?;
+    let scope = ApiDastScope {
+        engagement_id,
+        actor: user.claims.sub.clone(),
+    };
+
     // SSRF guard (QC-SCAN-2026-06-25 fixes a + b): reject non-http(s)
     // schemes, loopback, link-local, and cloud-metadata IPs BEFORE
     // dispatching the Postman replay. We rebind `base_url` to the
@@ -154,6 +182,7 @@ pub async fn scan(
         .api_dast
         .scan(
             &user.claims.tenant_id,
+            &scope,
             &collection,
             &base_url,
             bearer,
@@ -170,6 +199,7 @@ pub async fn scan(
         tenant_id = %user.claims.tenant_id,
         actor = %user.claims.sub,
         scan_id = %result.scan_id,
+        engagement_id = %scope.engagement_id,
         collection = %result.collection_name,
         base_url = %result.base_url,
         bearer_present = bearer_present,
@@ -236,6 +266,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
 pub fn map_api_dast(err: ApiDastPortError) -> ApiError {
     match err {
         ApiDastPortError::Invalid(m) => ApiError::Unprocessable(m),
+        ApiDastPortError::ScopeDenied(m) => ApiError::Unprocessable(format!("scope denied: {m}")),
         ApiDastPortError::Dependency(m) => ApiError::Dependency(m),
         ApiDastPortError::Internal(m) => ApiError::Internal(m),
     }
@@ -292,6 +323,15 @@ mod tests {
     fn map_invalid_is_unprocessable() {
         let err = map_api_dast(ApiDastPortError::Invalid("bad".into()));
         assert!(matches!(err, ApiError::Unprocessable(_)));
+    }
+
+    #[test]
+    fn map_scope_denied_is_unprocessable_with_reason() {
+        let err = map_api_dast(ApiDastPortError::ScopeDenied("out of scope".into()));
+        match err {
+            ApiError::Unprocessable(m) => assert!(m.contains("out of scope")),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

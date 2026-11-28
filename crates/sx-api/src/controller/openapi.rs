@@ -731,10 +731,18 @@ fn schemas_chunk_g() -> Value {
         },
         "ApiDastScanRequest": {
             "type": "object",
-            "required": ["base_url"],
+            "description": "multipart/form-data fields.",
+            "required": ["engagement_id", "base_url", "postman"],
             "properties": {
+                "engagement_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Active engagement whose scope, RoE window, denylist, intensity ceiling and kill switch must authorise base_url. Unauthorised targets are refused (422) before any request is sent."
+                },
                 "base_url": { "type": "string", "format": "uri" },
-                "openapi_spec_url": { "type": "string", "format": "uri" }
+                "postman": { "type": "string", "format": "binary", "description": "Postman v2.1 collection JSON." },
+                "bearer": { "type": "string", "description": "Optional bearer credential; never logged or persisted." },
+                "idor_probe_ids": { "type": "string", "description": "Comma-separated ids permitted in IDOR probes." }
             }
         },
         "ApiDastScanResultView": {
@@ -2102,7 +2110,8 @@ fn discovery_routes() -> Vec<PathEntry> {
                 "Discovery",
                 "runDastScan",
                 "Run an API DAST scan.",
-                "Crawls and fuzzes a target API (driven by an OpenAPI spec when supplied). \
+                "Replays an uploaded Postman collection against a target API (auth-bypass + \
+             IDOR probes). The target must be authorised by the named active engagement. \
              Requires bearer token (`scan:write`).",
                 "ApiDastScanRequest",
                 "ApiDastScanResultView",

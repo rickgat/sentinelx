@@ -3821,8 +3821,24 @@ pub struct ApiDastScanResultView {
     pub findings: Vec<ApiDastFindingView>,
 }
 
+/// Engagement authorisation context for an API DAST scan: the
+/// engagement whose Rules of Engagement must cover the target, and the
+/// authenticated actor requesting it (audit metadata).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiDastScope {
+    /// Engagement the scan runs under.
+    pub engagement_id: String,
+    /// Authenticated principal (JWT `sub`) requesting the scan.
+    pub actor: String,
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ApiDastPortError {
+    /// The engagement gate refused the target (out of scope, outside the
+    /// RoE window, denylisted, kill switch tripped, engagement not active
+    /// or missing, intensity above ceiling). Nothing was sent.
+    #[error("scope denied: {0}")]
+    ScopeDenied(String),
     #[error("invalid: {0}")]
     Invalid(String),
     #[error("dependency: {0}")]
@@ -3902,9 +3918,15 @@ pub trait ComplianceEvidencePort: Send + Sync {
 /// API DAST port — backs `POST /v1/discovery/dast/scan`.
 #[async_trait]
 pub trait ApiDastPort: Send + Sync + std::fmt::Debug {
+    /// Replay `collection` against `base_url`. Implementations MUST
+    /// authorise `base_url` against the engagement named in `scope`
+    /// (kill switch, status, RoE window, denylist, intensity ceiling,
+    /// scope) and fail closed with [`ApiDastPortError::ScopeDenied`]
+    /// before sending any request.
     async fn scan(
         &self,
         tenant_id: &str,
+        scope: &ApiDastScope,
         collection: &[u8],
         base_url: &str,
         bearer: Option<secrecy::SecretString>,

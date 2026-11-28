@@ -110,7 +110,7 @@ const EXAMPLE_MODULES: ExampleModule[] = [
       { method: "POST", path: "/v1/bas/chains/{chain-id}/run", label: "Run BAS chain", body: '{"engagement_id":"<engagement-id>"}' },
       { method: "POST", path: "/v1/graph/attack-paths", label: "Search attack paths", body: '{"source":"<asset-a>","target":"<asset-b>"}' },
       { method: "POST", path: "/v1/cloud/blast-radius", label: "Compute blast radius", body: '{"asset_id":"<asset>","max_depth":3}' },
-      { method: "POST", path: "/v1/discovery/dast/scan", label: "API DAST scan", body: '{"base_url":"https://api.example.com"}' },
+      { method: "POST", path: "/v1/discovery/dast/scan", label: "API DAST scan", body: '{"engagement_id":"<engagement-uuid>","base_url":"https://api.example.com"}' },
       { method: "POST", path: "/v1/pentest/runs", label: "Combined pentest run", body: '{"engagement_id":"<engagement-id>","name":"Q4 external","targets":["web-1.example.com"],"phases":[]}' },
       { method: "GET", path: "/v1/pentest/runs", label: "Pentest runs list" },
       { method: "POST", path: "/v1/redteam/chain", label: "Compose red-team chain", body: '{"objectives":["exfil-customer-data"]}' },

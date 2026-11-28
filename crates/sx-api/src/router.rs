@@ -3252,6 +3252,7 @@ mod tests {
         async fn scan(
             &self,
             tenant_id: &str,
+            _scope: &crate::port::ApiDastScope,
             _collection: &[u8],
             base_url: &str,
             _bearer: Option<secrecy::SecretString>,

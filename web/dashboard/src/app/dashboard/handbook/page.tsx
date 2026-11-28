@@ -637,7 +637,7 @@ export default async function HandbookPage() {
             <li>Parses Postman v2.1 collection.</li>
             <li>Replays against target API with variable substitution + bearer.</li>
             <li>Signal-class detectors: auth-bypass, IDOR, missing rate-limit, verbose 500, insecure CORS.</li>
-            <li>API: <code>POST /v1/discovery/dast/scan</code> (multipart). List via <code>GET /v1/discovery/dast/scans</code>.</li>
+            <li>API: <code>POST /v1/discovery/dast/scan</code> (multipart; <code>engagement_id</code> is required and the active engagement&apos;s scope must cover <code>base_url</code>). List via <code>GET /v1/discovery/dast/scans</code>.</li>
             <li>Authorization header redacted from logs and per-tenant scan history.</li>
           </ul>
         </Section>

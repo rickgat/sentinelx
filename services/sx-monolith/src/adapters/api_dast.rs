@@ -13,6 +13,9 @@
 //!   ([`ApiDastConfig::restrict_to_base_origin`]) so an absolute URL in an
 //!   uploaded collection — or a 3xx from the target — can never carry the
 //!   bearer credential to another host.
+//! * Authorise the base URL against the caller-named engagement (kill
+//!   switch, status, RoE window, denylist, intensity ceiling, scope) via a
+//!   [`DastScopeAuthorizer`] and fail closed BEFORE any request is sent.
 //! * Project the resulting [`ApiDastReport`] into the wire-side
 //!   [`ApiDastScanResultView`].
 //! * Persist scan results per-tenant in an in-memory ring (capped at
@@ -31,7 +34,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
-use sx_api::port::{ApiDastFindingView, ApiDastPort, ApiDastPortError, ApiDastScanResultView};
+use sx_api::port::{
+    ApiDastFindingView, ApiDastPort, ApiDastPortError, ApiDastScanResultView, ApiDastScope,
+};
 use sx_discovery::api_dast::{run_dast, ApiDastConfig, ApiDastFinding, PostmanCollection};
 use sx_discovery::error::DiscoveryError;
 use url::Url;
@@ -40,6 +45,21 @@ use zeroize::Zeroize;
 
 /// Per-tenant cap on the in-memory scan history.
 const MAX_HISTORY_PER_TENANT: usize = 100;
+
+/// Engagement authorisation seam for an API DAST target.
+///
+/// Production: [`super::pentest::EngagementDastAuthorizer`] (the same
+/// engagement gate the pentest `dast_api` phase uses). `Err(reason)` denies
+/// the scan; implementations must fail closed on any infrastructure error.
+#[async_trait]
+pub(crate) trait DastScopeAuthorizer: Send + Sync {
+    async fn authorize(
+        &self,
+        tenant_id: &str,
+        scope: &ApiDastScope,
+        base: &Url,
+    ) -> Result<(), String>;
+}
 
 /// Bundle of API DAST handles handed to the composition root.
 #[derive(Clone)]
@@ -58,7 +78,7 @@ pub(crate) struct ApiDastBundle {
 ///
 /// # Errors
 /// Returns an error when the HTTP client cannot be constructed.
-pub(crate) fn build() -> anyhow::Result<ApiDastBundle> {
+pub(crate) fn build(authorizer: Arc<dyn DastScopeAuthorizer>) -> anyhow::Result<ApiDastBundle> {
     let client = reqwest::Client::builder()
         .user_agent("SentinelX-Monolith/0.1")
         .redirect(reqwest::redirect::Policy::none())
@@ -66,13 +86,14 @@ pub(crate) fn build() -> anyhow::Result<ApiDastBundle> {
         .build()
         .map_err(|e| anyhow::anyhow!("api-dast http client: {e}"))?;
     Ok(ApiDastBundle {
-        api_dast: Arc::new(ApiDastAdapter::new(client)),
+        api_dast: Arc::new(ApiDastAdapter::new(client, authorizer)),
     })
 }
 
 /// Concrete `ApiDastPort` implementation.
 pub(crate) struct ApiDastAdapter {
     client: reqwest::Client,
+    authorizer: Arc<dyn DastScopeAuthorizer>,
     history: Mutex<HashMap<String, Vec<ApiDastScanResultView>>>,
 }
 
@@ -83,9 +104,10 @@ impl std::fmt::Debug for ApiDastAdapter {
 }
 
 impl ApiDastAdapter {
-    fn new(client: reqwest::Client) -> Self {
+    fn new(client: reqwest::Client, authorizer: Arc<dyn DastScopeAuthorizer>) -> Self {
         Self {
             client,
+            authorizer,
             history: Mutex::new(HashMap::new()),
         }
     }
@@ -142,6 +164,7 @@ impl ApiDastPort for ApiDastAdapter {
     async fn scan(
         &self,
         tenant_id: &str,
+        scope: &ApiDastScope,
         collection: &[u8],
         base_url: &str,
         bearer: Option<SecretString>,
@@ -158,6 +181,16 @@ impl ApiDastPort for ApiDastAdapter {
         let parsed = PostmanCollection::parse(collection).map_err(map_discovery)?;
         let base = Url::parse(base_url)
             .map_err(|e| ApiDastPortError::Invalid(format!("base_url parse failed: {e}")))?;
+        // Rules of Engagement gate — fail closed before anything is sent.
+        if scope.engagement_id.trim().is_empty() {
+            return Err(ApiDastPortError::ScopeDenied(
+                "engagement_id is required".into(),
+            ));
+        }
+        self.authorizer
+            .authorize(tenant_id, scope, &base)
+            .await
+            .map_err(ApiDastPortError::ScopeDenied)?;
         let mut cfg = ApiDastConfig::new(base.clone()).map_err(map_discovery)?;
         cfg.bearer = bearer.map(|s| s.expose_secret().to_owned());
         cfg.idor_probe_ids = idor_probe_ids;
@@ -218,6 +251,99 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    struct AllowAll;
+    #[async_trait]
+    impl DastScopeAuthorizer for AllowAll {
+        async fn authorize(&self, _: &str, _: &ApiDastScope, _: &Url) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct DenyAll;
+    #[async_trait]
+    impl DastScopeAuthorizer for DenyAll {
+        async fn authorize(&self, _: &str, _: &ApiDastScope, base: &Url) -> Result<(), String> {
+            Err(format!("target '{base}' is not in engagement scope"))
+        }
+    }
+
+    fn allow_all() -> Arc<dyn DastScopeAuthorizer> {
+        Arc::new(AllowAll)
+    }
+
+    fn scope() -> ApiDastScope {
+        ApiDastScope {
+            engagement_id: "00000000-0000-0000-0000-0000000000e1".into(),
+            actor: "tester".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_denied_by_engagement_gate_sends_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let bundle = build(Arc::new(DenyAll)).unwrap();
+        let raw = fixture_collection(&server.uri());
+        let err = bundle
+            .api_dast
+            .scan(
+                "tenant-1",
+                &scope(),
+                raw.as_bytes(),
+                &server.uri(),
+                Some(SecretString::from("test-token")),
+                Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiDastPortError::ScopeDenied(ref m) if m.contains("not in engagement scope"))
+        );
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        assert!(bundle
+            .api_dast
+            .list("tenant-1", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_without_engagement_id_is_denied() {
+        let server = MockServer::start().await;
+        let bundle = build(allow_all()).unwrap();
+        let raw = fixture_collection(&server.uri());
+        let empty = ApiDastScope {
+            engagement_id: "  ".into(),
+            actor: "tester".into(),
+        };
+        let err = bundle
+            .api_dast
+            .scan(
+                "tenant-1",
+                &empty,
+                raw.as_bytes(),
+                &server.uri(),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiDastPortError::ScopeDenied(_)));
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+    }
+
     fn fixture_collection(server: &str) -> String {
         format!(
             r#"{{
@@ -244,12 +370,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
             .mount(&server)
             .await;
-        let bundle = build().unwrap();
+        let bundle = build(allow_all()).unwrap();
         let raw = fixture_collection(&server.uri());
         let result = bundle
             .api_dast
             .scan(
                 "tenant-1",
+                &scope(),
                 raw.as_bytes(),
                 &server.uri(),
                 Some(SecretString::from("test-token")),
@@ -310,11 +437,12 @@ mod tests {
 }}"#,
             off = off_scope.uri()
         );
-        let bundle = build().unwrap();
+        let bundle = build(allow_all()).unwrap();
         let result = bundle
             .api_dast
             .scan(
                 "tenant-1",
+                &scope(),
                 raw.as_bytes(),
                 &in_scope.uri(),
                 Some(SecretString::from("pinned-secret-token")),
@@ -353,12 +481,13 @@ mod tests {
             )
             .mount(&in_scope)
             .await;
-        let bundle = build().unwrap();
+        let bundle = build(allow_all()).unwrap();
         let raw = fixture_collection(&in_scope.uri());
         bundle
             .api_dast
             .scan(
                 "tenant-1",
+                &scope(),
                 raw.as_bytes(),
                 &in_scope.uri(),
                 Some(SecretString::from("redirect-secret")),
@@ -375,10 +504,10 @@ mod tests {
 
     #[tokio::test]
     async fn scan_rejects_empty_collection() {
-        let bundle = build().unwrap();
+        let bundle = build(allow_all()).unwrap();
         let err = bundle
             .api_dast
-            .scan("t", b"", "http://example.com", None, Vec::new())
+            .scan("t", &scope(), b"", "http://example.com", None, Vec::new())
             .await
             .unwrap_err();
         assert!(matches!(err, ApiDastPortError::Invalid(_)));
@@ -386,11 +515,12 @@ mod tests {
 
     #[tokio::test]
     async fn scan_rejects_bad_base_url() {
-        let bundle = build().unwrap();
+        let bundle = build(allow_all()).unwrap();
         let err = bundle
             .api_dast
             .scan(
                 "t",
+                &scope(),
                 br#"{"info":{"name":"x"},"item":[]}"#,
                 "not-a-url",
                 None,
@@ -403,7 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_with_empty_tenant_is_invalid() {
-        let bundle = build().unwrap();
+        let bundle = build(allow_all()).unwrap();
         let err = bundle.api_dast.list("", 10).await.unwrap_err();
         assert!(matches!(err, ApiDastPortError::Invalid(_)));
     }
