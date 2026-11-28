@@ -130,7 +130,13 @@ impl EngagementServicePort for EngagementAdapter {
             scope,
             window_start: now,
             window_end,
-            max_intensity: ScanIntensity::PassiveValidation,
+            // Default ceiling: SafeInteractive. The create View carries no
+            // intensity field yet, so new engagements default here. This
+            // permits the Enumeration phase (low-rate, non-mutating probes —
+            // security-header / TLS finding scanners) in addition to passive
+            // Recon; ActiveExploit / RedTeam still require an explicit higher
+            // ceiling once the View exposes the field.
+            max_intensity: ScanIntensity::SafeInteractive,
         };
         let resp = self.create_uc.execute(request).await.map_err(domain_err)?;
         let engagement = self

@@ -43,6 +43,24 @@ const FINDING_6: &str = "f0000006-0000-0000-0000-000000000000";
 const FINDING_7: &str = "f0000007-0000-0000-0000-000000000000";
 const FINDING_8: &str = "f0000008-0000-0000-0000-000000000000";
 
+/// Seed ONLY the account-scaffolding tenant row — no engagements, assets,
+/// or findings.
+///
+/// Used on the empty-workspace dev path (`bootstrap.seed_demo_data = false`)
+/// so that `/v1/tenants/me` and other tenant-scoped lookups resolve for the
+/// bootstrap users, while the findings / assets / engagements lists stay
+/// empty until a real scan lands results. The tenant is part of the
+/// user/account scaffolding, not demo data, so it is seeded whenever
+/// bootstrap is enabled.
+pub(crate) fn tenant_only(tenant_id: &str, tenant_name: &str, tenants: &Arc<InMemoryTenants>) {
+    tenants.seed_one(TenantSummaryView {
+        id: tenant_id.to_owned(),
+        name: tenant_name.to_owned(),
+        slug: "default".to_owned(),
+        is_active: true,
+    });
+}
+
 /// Run the demo seed. Pushes 1 tenant, 3 engagements, 5 assets, 8 findings.
 ///
 /// Returns the total number of records inserted (`1 + 3 + 5 + 8 = 17` on

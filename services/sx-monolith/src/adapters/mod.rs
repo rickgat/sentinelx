@@ -791,53 +791,68 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     // anything is already present. Either branch emits a single info
     // line at startup so an operator can tell from the log whether the
     // seed applied or was a no-op.
-    if settings.bootstrap.enabled && settings.bootstrap.seed_demo_data {
+    if settings.bootstrap.enabled {
         if let (Some((concrete_assets, concrete_findings, concrete_tenants)), Some(inmem_eng)) =
             (in_memory_handles, inmem_engagement_repo.as_ref())
         {
-            if inmem_eng.is_empty() {
-                let tenant_id = settings.bootstrap.admin_tenant_id.map_or_else(
-                    || "01010101-0101-0101-0101-010101010101".to_owned(),
-                    |u| u.to_string(),
-                );
-                let inserted = seed::run(
+            let tenant_id = settings.bootstrap.admin_tenant_id.map_or_else(
+                || "01010101-0101-0101-0101-010101010101".to_owned(),
+                |u| u.to_string(),
+            );
+
+            if settings.bootstrap.seed_demo_data {
+                if inmem_eng.is_empty() {
+                    let inserted = seed::run(
+                        &tenant_id,
+                        &settings.bootstrap.admin_tenant_name,
+                        concrete_tenants,
+                        Arc::clone(inmem_eng),
+                        concrete_assets,
+                        concrete_findings,
+                    );
+                    tracing::info!(
+                        target: "adapters.seed",
+                        records = inserted,
+                        "demo data seed: applied {inserted} records",
+                    );
+                } else {
+                    tracing::info!(
+                        target: "adapters.seed",
+                        "demo data seed: repository already populated, skipped",
+                    );
+                }
+
+                // SX-REVIEW-002 / M2 (problem 2) — when the operator opted
+                // into dev-mode demo data but left Postgres disabled, every
+                // Pg-backed RBA path (LOW-002 / LOW-004 / LOW-005) is
+                // silently exercising the in-memory stub. Surface that as a
+                // single startup warn line so a "this looks fine in dev"
+                // signal can't be misread as "production wiring validated".
+                if !settings.database.enabled {
+                    tracing::warn!(
+                        target: "adapters.seed.pg_masked",
+                        "dev seed active with database.enabled=false — \
+                         Postgres-backed RBA paths (LOW-002/LOW-004/LOW-005) \
+                         are using in-memory stubs; production wiring is not \
+                         validated by this run",
+                    );
+                }
+            } else {
+                // Empty-workspace dev path: seed ONLY the account tenant so
+                // tenant-scoped lookups (`/v1/tenants/me`, etc.) resolve for
+                // the bootstrap users, while findings / assets / engagements
+                // stay empty until a real scan lands results.
+                seed::tenant_only(
                     &tenant_id,
                     &settings.bootstrap.admin_tenant_name,
-                    concrete_tenants,
-                    Arc::clone(inmem_eng),
-                    concrete_assets,
-                    concrete_findings,
+                    &concrete_tenants,
                 );
                 tracing::info!(
                     target: "adapters.seed",
-                    records = inserted,
-                    "demo data seed: applied {inserted} records",
-                );
-            } else {
-                tracing::info!(
-                    target: "adapters.seed",
-                    "demo data seed: repository already populated, skipped",
+                    "tenant-only seed applied (seed_demo_data=false): \
+                     account tenant present, workspace empty",
                 );
             }
-        }
-
-        // SX-REVIEW-002 / M2 (problem 2) — when the operator opted into
-        // dev-mode demo data but left Postgres disabled, every
-        // Pg-backed RBA path lands LOW-002 / LOW-004 / LOW-005 is
-        // silently exercising the in-memory stub. Surface that as a
-        // single startup warn line so a "this looks fine in dev"
-        // signal can't be misread as "production wiring validated".
-        // The dev-mode-with-demo case is the specific concern; the
-        // generic `postgres adapter disabled` log at line ~177 stays
-        // at debug (M3 demoted it intentionally for prod paths).
-        if !settings.database.enabled {
-            tracing::warn!(
-                target: "adapters.seed.pg_masked",
-                "dev seed active with database.enabled=false — \
-                 Postgres-backed RBA paths (LOW-002/LOW-004/LOW-005) \
-                 are using in-memory stubs; production wiring is not \
-                 validated by this run",
-            );
         }
     }
 
