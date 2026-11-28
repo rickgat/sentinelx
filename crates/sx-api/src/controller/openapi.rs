@@ -1274,7 +1274,25 @@ fn schemas_chunk_pentest() -> Value {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Optional snake_case phase subset; empty runs the full plan."
-                }
+                },
+                "dast_api": { "$ref": "#/components/schemas/PentestDastApiRequest" }
+            }
+        },
+        "PentestDastApiRequest": {
+            "type": "object",
+            "description": "Optional authenticated API-DAST input for the `dast_api` phase. The base_url must be inside the engagement scope; requests are pinned to its origin.",
+            "required": ["base_url", "postman_collection"],
+            "properties": {
+                "base_url": { "type": "string", "format": "uri" },
+                "postman_collection": {
+                    "description": "Postman v2.1 collection as a JSON object or a JSON-encoded string."
+                },
+                "bearer_token": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "description": "Bearer credential for replayed requests. Never persisted, logged, or returned."
+                },
+                "idor_probe_ids": { "type": "array", "items": { "type": "string" } }
             }
         },
         "PentestFindingView": {

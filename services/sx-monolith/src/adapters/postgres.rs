@@ -1081,6 +1081,12 @@ impl FindingRepositoryPort for PgFindingsAdapter {
         // parseable; otherwise we let Postgres default it to `now()`.
         let detected_at = parse_rfc3339_opt(&view.first_seen);
 
+        // Emitters speak the wire vocabulary (`high`, `open`); the table's
+        // CHECK constraints use the storage enums (`High`, `New`). Map here
+        // so every emitter's insert is valid against the schema.
+        let severity = normalize_finding_severity(&view.severity);
+        let status = normalize_new_finding_status(&view.status);
+
         let mut tx = begin_tenant_tx(&self.pool, tenant_uuid, self.stmt_timeout_ms).await?;
 
         // Idempotent insert keyed by `findings.id` (PRIMARY KEY) — the
@@ -1115,8 +1121,8 @@ impl FindingRepositoryPort for PgFindingsAdapter {
         .bind(engagement_uuid)
         .bind(asset_uuid)
         .bind(&rule_id)
-        .bind(&view.severity)
-        .bind(&view.status)
+        .bind(&severity)
+        .bind(&status)
         .bind(&view.title)
         .bind(&view.description)
         .bind(detected_at)
@@ -1176,6 +1182,34 @@ fn extract_finding_insert_metadata(
         ));
     }
     Ok((engagement_uuid, rule_id.to_owned()))
+}
+
+/// Map a wire severity (`critical` / `high` / … any case) onto the
+/// `findings.severity` CHECK vocabulary (`Critical`, `High`, `Medium`,
+/// `Low`, `Info`). Unknown values pass through unchanged so the CHECK
+/// constraint still rejects them loudly.
+fn normalize_finding_severity(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "critical" => "Critical".to_owned(),
+        "high" => "High".to_owned(),
+        "medium" => "Medium".to_owned(),
+        "low" => "Low".to_owned(),
+        "info" | "informational" => "Info".to_owned(),
+        _ => raw.to_owned(),
+    }
+}
+
+/// Map a wire status for a *new* finding onto the `findings.status` CHECK
+/// vocabulary. Only the non-terminal states are mapped: an insert never
+/// sets `resolved_at`, so a terminal status would violate the table's
+/// resolved-timestamp CHECK regardless. Unknown values pass through.
+fn normalize_new_finding_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "open" | "new" => "New".to_owned(),
+        "triaged" => "Triaged".to_owned(),
+        "in_progress" | "inprogress" => "InProgress".to_owned(),
+        _ => raw.to_owned(),
+    }
 }
 
 /// Best-effort RFC 3339 parse — returns `None` on any error so the SQL
@@ -1416,5 +1450,26 @@ mod tests {
         let now = OffsetDateTime::now_utc();
         let s = rfc3339(now);
         assert!(s.contains('T'), "{s} should be RFC3339");
+    }
+
+    #[test]
+    fn finding_insert_vocabulary_maps_to_check_enums() {
+        for (wire, db) in [
+            ("critical", "Critical"),
+            ("HIGH", "High"),
+            ("medium", "Medium"),
+            ("low", "Low"),
+            ("info", "Info"),
+            ("High", "High"),
+        ] {
+            assert_eq!(normalize_finding_severity(wire), db);
+        }
+        assert_eq!(normalize_new_finding_status("open"), "New");
+        assert_eq!(normalize_new_finding_status("New"), "New");
+        assert_eq!(normalize_new_finding_status("triaged"), "Triaged");
+        assert_eq!(normalize_new_finding_status("in_progress"), "InProgress");
+        // Unknown values pass through so the SQL CHECK still rejects them.
+        assert_eq!(normalize_finding_severity("bogus"), "bogus");
+        assert_eq!(normalize_new_finding_status("closed"), "closed");
     }
 }

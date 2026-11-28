@@ -465,6 +465,24 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         } else {
             Arc::new(sx_pentest::testing::InMemoryPentestRepository::new())
         };
+    // Asset write side — built here (ahead of the pentest orchestrator) so
+    // pentest-run findings can register their assets in the same store the
+    // `/v1/assets` surface writes; reused below for `POST /v1/assets` and
+    // the bulk importer.
+    let asset_write_bundle = if let Some((ref ca, _, _)) = in_memory_handles {
+        asset_write::AssetWriteBundle::build(Arc::clone(ca))
+    } else if let Some(pg) = postgres_bundle.as_ref() {
+        // Postgres enabled: write to the same `assets` table the read adapter
+        // queries (previously this fell back to a detached in-memory store, so
+        // POST/PATCH/DELETE /v1/assets were invisible + lost on restart). The
+        // bulk-import bundle below reuses this port, so it is durable too.
+        asset_write::AssetWriteBundle::from_port(postgres::asset_write_adapter(
+            pg.pool.clone(),
+            settings.database.statement_timeout_ms,
+        ))
+    } else {
+        asset_write::AssetWriteBundle::build(Arc::new(repository::InMemoryAssets::default()))
+    };
     let pentest_bundle = pentest::build(
         pentest_graph,
         pentest_report_uc,
@@ -472,6 +490,14 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         Arc::clone(&engagement_bundle.kill_switch_concrete),
         &settings.engagement,
         pentest_repo,
+        // Completed runs materialise their correlated findings into the
+        // shared (outcome-observed + alerting-decorated) findings repo that
+        // `/v1/findings` and the dashboard read.
+        pentest::PentestFindingStores {
+            findings: Arc::clone(&findings),
+            assets: Arc::clone(&assets),
+            asset_write: Arc::clone(&asset_write_bundle.write),
+        },
     )?;
     let remediation_bundle = remediation::build(phase3_http.clone(), &settings.ai_copilot);
     let compliance_bundle = compliance::build();
@@ -724,20 +750,6 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
             .as_ref()
             .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
     );
-    let asset_write_bundle = if let Some((ref ca, _, _)) = in_memory_handles {
-        asset_write::AssetWriteBundle::build(Arc::clone(ca))
-    } else if let Some(pg) = postgres_bundle.as_ref() {
-        // Postgres enabled: write to the same `assets` table the read adapter
-        // queries (previously this fell back to a detached in-memory store, so
-        // POST/PATCH/DELETE /v1/assets were invisible + lost on restart). The
-        // bulk-import bundle below reuses this port, so it is durable too.
-        asset_write::AssetWriteBundle::from_port(postgres::asset_write_adapter(
-            pg.pool.clone(),
-            settings.database.statement_timeout_ms,
-        ))
-    } else {
-        asset_write::AssetWriteBundle::build(Arc::new(repository::InMemoryAssets::default()))
-    };
     // Bulk-import bundle reuses the same `AssetWritePort` trait object so
     // duplicate detection and tenant scoping share one mutex with the
     // per-row `POST /v1/assets` flow.

@@ -330,6 +330,15 @@ pub struct ApiDastConfig {
     /// IDOR probes. Only the *first* entry is used per item; we never
     /// fan out aggressively.
     pub idor_probe_ids: Vec<String>,
+    /// When `true`, every outbound request (replay, auth-bypass shadow,
+    /// IDOR probe, rate-limit burst) must target the same origin
+    /// (scheme + host + port) as [`Self::base_url`]; any other request is
+    /// refused before it is sent. Scope-gated callers (the pentest
+    /// orchestrator authorises `base_url` against the engagement scope)
+    /// set this so an absolute URL baked into an uploaded collection can
+    /// neither reach an out-of-scope host nor receive the bearer
+    /// credential. Defaults to `false` for backward compatibility.
+    pub restrict_to_base_origin: bool,
 }
 
 impl ApiDastConfig {
@@ -362,6 +371,7 @@ impl ApiDastConfig {
             request_timeout: Duration::from_secs(5),
             max_body_bytes: MAX_BODY_BYTES,
             idor_probe_ids: Vec::new(),
+            restrict_to_base_origin: false,
         };
         cfg.check()?;
         Ok(cfg)
@@ -979,6 +989,13 @@ async fn dispatch(
     req: &MaterialisedRequest,
     cfg: &ApiDastConfig,
 ) -> Result<CapturedResponse, DiscoveryError> {
+    if cfg.restrict_to_base_origin && !same_origin(&req.url, &cfg.base_url) {
+        return Err(DiscoveryError::safety_gate(format!(
+            "request to `{}` is outside the authorised base origin `{}`",
+            redact_url(&req.url),
+            cfg.base_url.origin().ascii_serialization(),
+        )));
+    }
     let method = Method::from_bytes(req.method.as_bytes())
         .map_err(|e| DiscoveryError::config(format!("invalid method `{}`: {e}", req.method)))?;
     let mut builder: RequestBuilder = client.request(method, &req.url);
@@ -1086,6 +1103,21 @@ fn cors_is_insecure(h: &HeaderMap) -> bool {
         .map(str::trim);
     matches!(allow_origin, Some("*"))
         && matches!(allow_creds, Some(v) if v.eq_ignore_ascii_case("true"))
+}
+
+/// `true` when `url` parses and shares `base`'s origin (scheme, host, and
+/// effective port). An unparseable URL is never same-origin (fail closed).
+fn same_origin(url: &str, base: &Url) -> bool {
+    Url::parse(url).is_ok_and(|u| u.origin() == base.origin())
+}
+
+/// Render a URL for diagnostics with any userinfo / query stripped, so a
+/// credential embedded in a collection URL never reaches the log.
+fn redact_url(url: &str) -> String {
+    Url::parse(url).map_or_else(
+        |_| "<unparseable url>".to_owned(),
+        |u| format!("{}{}", u.origin().ascii_serialization(), u.path()),
+    )
 }
 
 fn build_idor_probe(req: &MaterialisedRequest, probe_id: &str) -> Option<MaterialisedRequest> {
@@ -1334,6 +1366,60 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.check_id == "auth-bypass" && f.url.ends_with("/users/42")));
+    }
+
+    #[test]
+    fn same_origin_compares_scheme_host_and_port() {
+        let base = Url::parse("http://127.0.0.1:8080/api").unwrap();
+        assert!(same_origin("http://127.0.0.1:8080/other", &base));
+        assert!(!same_origin("http://127.0.0.1:9090/api", &base));
+        assert!(!same_origin("https://127.0.0.1:8080/api", &base));
+        assert!(!same_origin("http://evil.example/api", &base));
+        assert!(!same_origin("not a url", &base));
+        assert_eq!(
+            redact_url("http://user:pw@h:1/p?token=x"),
+            "http://h:1/p".to_owned()
+        );
+    }
+
+    #[tokio::test]
+    async fn restrict_to_base_origin_blocks_off_origin_requests() {
+        // The in-scope server is the configured base; the collection also
+        // carries an absolute URL pointing at a second, out-of-scope server.
+        let in_scope = MockServer::start().await;
+        let off_scope = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&in_scope)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&off_scope)
+            .await;
+        let raw = format!(
+            r#"{{
+"info": {{ "name": "t" }},
+"item": [
+  {{ "name": "in", "request": {{ "method": "GET", "url": "{{{{baseUrl}}}}/users/42" }} }},
+  {{ "name": "out", "request": {{ "method": "GET", "url": "{off}/users/43" }} }}
+]
+}}"#,
+            off = off_scope.uri()
+        );
+        let collection = PostmanCollection::parse(raw.as_bytes()).unwrap();
+        let mut cfg = ApiDastConfig::new(Url::parse(&in_scope.uri()).unwrap()).unwrap();
+        cfg.bearer = Some("pinned-token".into());
+        cfg.restrict_to_base_origin = true;
+        cfg.request_timeout = Duration::from_secs(2);
+
+        let client = Client::builder().build().unwrap();
+        let report = run_dast(&client, &collection, &cfg).await.unwrap();
+        assert!(
+            off_scope.received_requests().await.unwrap().is_empty(),
+            "no request may reach the off-origin host"
+        );
+        assert!(!in_scope.received_requests().await.unwrap().is_empty());
+        assert!(report.findings.iter().all(|f| !f.url.contains("/users/43")));
     }
 
     #[tokio::test]
