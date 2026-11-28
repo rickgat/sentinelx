@@ -134,6 +134,15 @@ impl FindingRepositoryPort for AlertingFindingRepo {
         self.alert_for(&persisted);
         Ok(persisted)
     }
+    /// Re-observation is not a new finding — forward without alerting.
+    async fn touch_last_seen(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        at: time::OffsetDateTime,
+    ) -> Result<(), EngagementPortError> {
+        self.inner.touch_last_seen(tenant_id, id, at).await
+    }
 }
 
 /// Wrap `inner` with alerting when at least one sink is configured.

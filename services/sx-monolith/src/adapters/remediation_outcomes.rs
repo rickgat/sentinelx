@@ -174,6 +174,16 @@ impl FindingRepositoryPort for ObservingFindingRepository {
         self.inner.insert(view).await
     }
 
+    /// Re-observation is not a status transition — forward, no hook.
+    async fn touch_last_seen(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        at: time::OffsetDateTime,
+    ) -> Result<(), EngagementPortError> {
+        self.inner.touch_last_seen(tenant_id, id, at).await
+    }
+
     async fn update_status(
         &self,
         tenant_id: &str,

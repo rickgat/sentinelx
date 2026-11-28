@@ -289,6 +289,33 @@ impl FindingRepositoryPort for InMemoryFindings {
         g.insert(key, view.clone());
         Ok(view)
     }
+
+    /// Advance `last_seen` to `at` (never backwards); status untouched.
+    async fn touch_last_seen(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        at: time::OffsetDateTime,
+    ) -> Result<(), EngagementPortError> {
+        let mut g = self
+            .rows
+            .lock()
+            .map_err(|_| EngagementPortError::Internal("findings lock poisoned".into()))?;
+        let Some(view) = g.get_mut(&(tenant_id.to_owned(), id.to_owned())) else {
+            return Err(EngagementPortError::NotFound);
+        };
+        let current = time::OffsetDateTime::parse(
+            &view.last_seen,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .ok();
+        if current.is_none_or(|c| at > c) {
+            if let Ok(s) = at.format(&time::format_description::well_known::Rfc3339) {
+                view.last_seen = s;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]

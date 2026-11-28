@@ -192,7 +192,7 @@ async fn maybe_seed_bootstrap(
 
 /// Wrap the pool in the three trait-object adapters and pack them into a
 /// [`PostgresBundle`].
-fn assemble_bundle(pool: PgPool, stmt_timeout_ms: u64) -> PostgresBundle {
+pub(crate) fn assemble_bundle(pool: PgPool, stmt_timeout_ms: u64) -> PostgresBundle {
     let tenants: Arc<dyn TenantRepositoryPort> = Arc::new(PgTenantsAdapter {
         pool: pool.clone(),
         stmt_timeout_ms,
@@ -894,9 +894,9 @@ struct PgFindingsAdapter {
 /// Internal helper translating a single `findings` row to the wire DTO.
 ///
 /// The `findings` schema has no `cvss` column (CVSS lives on the `cves`
-/// table) and no `updated_at` column; we project `detected_at` /
-/// `triaged_at | resolved_at | detected_at` into the API's `first_seen` /
-/// `last_seen` fields.
+/// table) and no `updated_at` column; we project `detected_at` into the
+/// API's `first_seen` and the later of `last_seen_at` and
+/// `triaged_at | resolved_at | detected_at` into `last_seen`.
 fn row_to_finding_view(row: &PgRow) -> Result<FindingView, EngagementPortError> {
     let id: Uuid = row
         .try_get("id")
@@ -929,7 +929,16 @@ fn row_to_finding_view(row: &PgRow) -> Result<FindingView, EngagementPortError> 
         .try_get("resolved_at")
         .map_err(|e| EngagementPortError::Internal(format!("decode findings.resolved_at: {e}")))?;
 
-    let last_seen_ts = resolved_at.or(triaged_at).unwrap_or(detected_at);
+    // `last_seen_at` (migration 20271134) is stamped when a re-run scan
+    // re-observes the finding; NULL on rows never re-observed. Fall back to
+    // the historical lifecycle-derived projection and never report a value
+    // older than it.
+    let last_seen_at: Option<OffsetDateTime> = row
+        .try_get("last_seen_at")
+        .map_err(|e| EngagementPortError::Internal(format!("decode findings.last_seen_at: {e}")))?;
+
+    let fallback_last_seen = resolved_at.or(triaged_at).unwrap_or(detected_at);
+    let last_seen_ts = last_seen_at.map_or(fallback_last_seen, |t| t.max(fallback_last_seen));
 
     Ok(FindingView {
         id: id.to_string(),
@@ -970,7 +979,7 @@ impl FindingRepositoryPort for PgFindingsAdapter {
 
         let rows = sqlx::query(
             "SELECT id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                    title, description, evidence_refs, detected_at, triaged_at, resolved_at \
+                    title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
              FROM findings WHERE tenant_id = $1 \
              ORDER BY detected_at DESC, id LIMIT $2 OFFSET $3",
         )
@@ -997,7 +1006,7 @@ impl FindingRepositoryPort for PgFindingsAdapter {
 
         let row = sqlx::query(
             "SELECT id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                    title, description, evidence_refs, detected_at, triaged_at, resolved_at \
+                    title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
              FROM findings WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_uuid)
@@ -1046,7 +1055,7 @@ impl FindingRepositoryPort for PgFindingsAdapter {
                  END \
              WHERE tenant_id = $1 AND id = $2 \
              RETURNING id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                       title, description, evidence_refs, detected_at, triaged_at, resolved_at",
+                       title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at",
         )
         .bind(tenant_uuid)
         .bind(finding_uuid)
@@ -1105,14 +1114,14 @@ impl FindingRepositoryPort for PgFindingsAdapter {
                 ) \
                 ON CONFLICT (id) DO NOTHING \
                 RETURNING id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                          title, description, evidence_refs, detected_at, triaged_at, resolved_at \
+                          title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
             ) \
             SELECT id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                   title, description, evidence_refs, detected_at, triaged_at, resolved_at \
+                   title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
             FROM inserted \
             UNION ALL \
             SELECT id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                   title, description, evidence_refs, detected_at, triaged_at, resolved_at \
+                   title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
             FROM findings WHERE id = $1 AND tenant_id = $2 \
             LIMIT 1",
         )
@@ -1138,6 +1147,38 @@ impl FindingRepositoryPort for PgFindingsAdapter {
                 "insert returned no row from CTE union".to_owned(),
             )),
         }
+    }
+
+    /// Advance `findings.last_seen_at` to `at` (`GREATEST`, so it never
+    /// moves backwards). Touches no other column — status and the triage /
+    /// resolution timestamps an operator set are preserved.
+    async fn touch_last_seen(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<(), EngagementPortError> {
+        let tenant_uuid = parse_uuid("tenant_id", tenant_id)?;
+        let finding_uuid = parse_uuid("finding_id", id)?;
+        let mut tx = begin_tenant_tx(&self.pool, tenant_uuid, self.stmt_timeout_ms).await?;
+
+        let res = sqlx::query(
+            "UPDATE findings SET last_seen_at = GREATEST(last_seen_at, $3) \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_uuid)
+        .bind(finding_uuid)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_error(&e))?;
+
+        tx.commit().await.map_err(|e| map_sqlx_error(&e))?;
+
+        if res.rows_affected() == 0 {
+            return Err(EngagementPortError::NotFound);
+        }
+        Ok(())
     }
 }
 
