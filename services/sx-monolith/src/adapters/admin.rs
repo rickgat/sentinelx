@@ -16,6 +16,12 @@
 //! | `admin`   | `*:*` (full wildcard) |
 //! | `analyst` | `findings:read`, `findings:update`, `engagements:read`, `risk:calculate`, `reports:render`, `compliance:read` |
 //! | `ops`     | `assets:read`, `engagements:read`, `engagements:create`, `safety:trip`, `autonomy:run`, `cloud:inventory`, `admin:users` |
+//! | `security_lead` | `engagement:read`, `engagement:approve` |
+//!
+//! `engagement:approve` (four-eyes sign-off for `active_exploit` /
+//! `red_team` engagements, `POST /v1/engagements/:id/approve`) is granted
+//! only to `security_lead` (and implicitly to `admin` via `*:*`). It is
+//! deliberately absent from `analyst` and `ops`.
 //!
 //! Unknown names are silently dropped.
 
@@ -181,6 +187,10 @@ fn role_for_name(name: &str, tenant: TenantId) -> Option<Role> {
         .iter()
         .filter_map(|p| Permission::parse(p).ok())
         .collect(),
+        "security_lead" => ["engagement:read", "engagement:approve"]
+            .iter()
+            .filter_map(|p| Permission::parse(p).ok())
+            .collect(),
         _ => return None,
     };
     Some(Role {
@@ -381,6 +391,28 @@ mod tests {
         let tenant = TenantId::new();
         let role = role_for_name("analyst", tenant).expect("analyst role");
         assert_eq!(role.permissions.len(), 6);
+    }
+
+    #[test]
+    fn engagement_approve_granted_only_to_security_lead_and_admin() {
+        let tenant = TenantId::new();
+        let approve = Permission::parse("engagement:approve").unwrap();
+        let grants = |name: &str| {
+            role_for_name(name, tenant)
+                .unwrap()
+                .permissions
+                .iter()
+                .any(|p| {
+                    (p.resource() == approve.resource() || p.resource() == "*")
+                        && (p.action() == approve.action() || p.action() == "*")
+                })
+        };
+        assert!(grants("security_lead"));
+        assert!(grants("admin"));
+        assert!(!grants("analyst"));
+        assert!(!grants("ops"));
+        let lead = role_for_name("security_lead", tenant).unwrap();
+        assert_eq!(lead.permissions.len(), 2);
     }
 
     #[test]

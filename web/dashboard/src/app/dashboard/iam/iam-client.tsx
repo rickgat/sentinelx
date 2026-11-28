@@ -28,7 +28,7 @@ import { useToast } from "@/components/toast";
  * client beyond the in-memory `password` state for the active form.
  */
 
-const ROLES: ReadonlyArray<string> = ["admin", "analyst", "ops"];
+const ROLES: ReadonlyArray<string> = ["admin", "analyst", "ops", "security_lead"];
 const PASSWORD_MIN = 12;
 const PASSWORD_GENERATED_LEN = 24;
 

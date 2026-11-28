@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sx_core::value_object::ids::{EngagementId, TenantId, UserId};
 
 use crate::error::EngagementError;
-use crate::model::engagement::{EngagementApproval, EngagementStatus};
+use crate::model::engagement::EngagementStatus;
 use crate::port::EngagementRepository;
 use crate::service::clock::Clock;
 
@@ -45,7 +45,8 @@ impl ApproveEngagementUseCase {
             });
         }
 
-        engagement.add_approval(EngagementApproval::new(approver, self.clock.now()))?;
+        // Four-eyes + one-approval-per-user rules live on the aggregate.
+        engagement.record_approval(approver, self.clock.now())?;
         self.repo.update(&engagement).await?;
         Ok(engagement.unique_approver_count())
     }
@@ -113,6 +114,7 @@ mod tests {
             t,
         )
         .unwrap()
+        .with_created_by(UserId::new().to_string())
     }
 
     #[tokio::test]
@@ -143,6 +145,21 @@ mod tests {
         uc.execute(t, id, user).await.unwrap();
         let r = uc.execute(t, id, user).await;
         assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn creator_cannot_approve_own_engagement() {
+        let repo = Arc::new(Repo::default());
+        let creator = UserId::new();
+        let e = make_draft().with_created_by(creator.to_string());
+        let (t, id) = (e.tenant_id, e.id);
+        repo.create(&e).await.unwrap();
+        let uc = ApproveEngagementUseCase::new(
+            repo,
+            Arc::new(FakeClock::new(OffsetDateTime::UNIX_EPOCH)),
+        );
+        let r = uc.execute(t, id, creator).await;
+        assert!(matches!(r, Err(EngagementError::ApprovalRejected(_))));
     }
 
     #[tokio::test]

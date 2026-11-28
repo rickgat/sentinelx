@@ -12,6 +12,13 @@ use thiserror::Error;
 /// Public error surface of the sx-engagement crate.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EngagementError {
+    /// An approval could not be recorded (self-approval under the
+    /// four-eyes rule, duplicate approver, non-draft engagement, or an
+    /// engagement without a recorded creator). The message is safe to show
+    /// to the caller.
+    #[error("approval rejected: {0}")]
+    ApprovalRejected(String),
+
     /// A scan request targeted something outside the engagement scope.
     #[error("scope violation: {0}")]
     ScopeViolation(String),

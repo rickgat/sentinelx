@@ -10,7 +10,7 @@ import { intensityOption } from "@/lib/engagement-intensity";
 import { hasPermission } from "@/lib/permissions";
 import { getAccessToken } from "@/lib/server-fetch";
 import type { Engagement, EngagementStatus } from "@/lib/types";
-import { EngagementActions } from "./engagement-actions";
+import { EngagementActions, type ApprovalState } from "./engagement-actions";
 
 const statusVariant: Record<EngagementStatus, "info" | "success" | "medium" | "outline"> = {
   draft: "outline",
@@ -47,7 +47,23 @@ export default async function EngagementDetailPage({
   }
 
   const session = await auth();
-  const canRunPentest = hasPermission(session?.user.permissions ?? [], "pentest:run");
+  const permissions = session?.user.permissions ?? [];
+  const canRunPentest = hasPermission(permissions, "pentest:run");
+  const approvals = engagement.approvals ?? [];
+  const userId = session?.user.id;
+  // Present only for approval-gated ceilings (active_exploit / red_team, or
+  // any tier the operator config raises to 2+ approvals).
+  const approval: ApprovalState | undefined =
+    typeof engagement.approvals_required === "number"
+      ? {
+          required: engagement.approvals_required,
+          have: new Set(approvals.map((a) => a.approver)).size,
+          canApprove: hasPermission(permissions, "engagement:approve"),
+          approvedByMe:
+            typeof userId === "string" && approvals.some((a) => a.approver === userId),
+          isCreator: typeof userId === "string" && engagement.created_by === userId,
+        }
+      : undefined;
   const intensity =
     engagement.max_intensity !== undefined ? intensityOption(engagement.max_intensity) : undefined;
 
@@ -105,6 +121,26 @@ export default async function EngagementDetailPage({
                 </dd>
               </div>
             ) : null}
+            {approval !== undefined ? (
+              <div>
+                <dt className="text-xs uppercase tracking-wide text-muted-foreground">
+                  Approvals
+                </dt>
+                <dd className="mt-1 text-sm text-foreground">
+                  {Math.min(approval.have, approval.required)} / {approval.required} approvals
+                  {approvals.length > 0 ? (
+                    <span className="block text-[11px] text-muted-foreground">
+                      {approvals
+                        .map(
+                          (a) =>
+                            `${a.approver.slice(0, 8)} · ${a.approved_at.slice(0, 19).replace("T", " ")}`,
+                        )
+                        .join(", ")}
+                    </span>
+                  ) : null}
+                </dd>
+              </div>
+            ) : null}
           </dl>
 
           <div>
@@ -129,6 +165,7 @@ export default async function EngagementDetailPage({
         id={engagement.id}
         status={engagement.status}
         canRunPentest={canRunPentest}
+        approval={approval}
       />
     </div>
   );

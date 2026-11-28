@@ -52,6 +52,15 @@ pub struct CreateEngagementView {
     pub max_intensity: Option<EngagementIntensityView>,
 }
 
+/// A single recorded approval on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngagementApprovalView {
+    /// Approver user id (the authenticated principal's `sub`).
+    pub approver: String,
+    /// RFC 3339 UTC timestamp of the approval.
+    pub approved_at: String,
+}
+
 /// Engagement projection on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngagementView {
@@ -71,6 +80,18 @@ pub struct EngagementView {
     /// compatibility with clients that predate the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_intensity: Option<EngagementIntensityView>,
+    /// Subject of the principal that created the engagement. Absent for
+    /// legacy / seeded engagements without a recorded creator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    /// Approvals on file (one per approver).
+    #[serde(default)]
+    pub approvals: Vec<EngagementApprovalView>,
+    /// Unique approvals required before `activate` succeeds. Absent when
+    /// the engagement's ceiling is not approval-gated (single-operator
+    /// activation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_required: Option<u32>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
     /// RFC 3339 UTC last update timestamp.
@@ -86,8 +107,18 @@ pub struct UpdateEngagementView {
     /// New description (optional).
     #[validate(length(max = 4_000))]
     pub description: Option<String>,
-    /// New status (optional).
+    /// New status (optional). Ignored — status changes go through the
+    /// dedicated transition endpoints.
     pub status: Option<String>,
+    /// Replacement scope list (optional; draft engagements only). Changing
+    /// the scope discards every approval on file.
+    #[validate(length(min = 1, max = 1_000))]
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    /// New scan-intensity ceiling (optional; draft engagements only).
+    /// Changing the ceiling discards every approval on file.
+    #[serde(default)]
+    pub max_intensity: Option<EngagementIntensityView>,
 }
 
 /// Abort-engagement request body.
@@ -181,6 +212,9 @@ mod tests {
             scopes: vec!["10.0.0.0/24".into()],
             status: "draft".into(),
             max_intensity: Some(EngagementIntensityView::SafeInteractive),
+            created_by: None,
+            approvals: vec![],
+            approvals_required: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
         };

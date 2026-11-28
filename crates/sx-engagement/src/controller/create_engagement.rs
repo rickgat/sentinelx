@@ -37,11 +37,12 @@ impl CreateEngagementUseCase {
             window_start,
             window_end,
             max_intensity,
+            created_by,
         } = req;
 
         let window = TimeWindow::new(window_start, window_end)?;
         let now = self.clock.now();
-        let engagement = Engagement::new_draft(
+        let mut engagement = Engagement::new_draft(
             EngagementId::new(),
             tenant_id,
             name,
@@ -50,6 +51,7 @@ impl CreateEngagementUseCase {
             max_intensity,
             now,
         )?;
+        engagement.created_by = created_by;
 
         self.repo.create(&engagement).await?;
 
@@ -129,6 +131,7 @@ mod tests {
             window_start: OffsetDateTime::UNIX_EPOCH,
             window_end: OffsetDateTime::UNIX_EPOCH + Duration::hours(1),
             max_intensity: ScanIntensity::SafeInteractive,
+            created_by: None,
         };
         let resp = uc.execute(req).await.unwrap();
         assert_eq!(resp.status, EngagementStatus::Draft);
@@ -152,6 +155,7 @@ mod tests {
             window_start: OffsetDateTime::UNIX_EPOCH,
             window_end: OffsetDateTime::UNIX_EPOCH,
             max_intensity: ScanIntensity::SafeInteractive,
+            created_by: None,
         };
         let r = uc.execute(req).await;
         assert!(r.is_err());

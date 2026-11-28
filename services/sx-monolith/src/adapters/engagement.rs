@@ -32,9 +32,12 @@ use sx_api::port::{
     KillSwitchTrigger,
 };
 use sx_api::view::engagement_view::{
-    CreateEngagementView, EngagementIntensityView, EngagementView, UpdateEngagementView,
+    CreateEngagementView, EngagementApprovalView, EngagementIntensityView, EngagementView,
+    UpdateEngagementView,
 };
-use sx_core::value_object::ids::{EngagementId, TenantId};
+use sx_audit::prelude::{Actor, ActorKind, AuditAction, NewAuditEvent, RecordAuditEventUseCase};
+use sx_config::schema::engagement::EngagementConfig;
+use sx_core::value_object::ids::{EngagementId, TenantId, UserId};
 use sx_engagement::controller::create_engagement::CreateEngagementUseCase;
 use sx_engagement::controller::trigger_kill_switch::TriggerKillSwitchUseCase;
 use sx_engagement::model::engagement::{Engagement, EngagementStatus};
@@ -68,12 +71,170 @@ pub(crate) struct EngagementBundle {
     pub kill_switch_concrete: Arc<dyn KillSwitch>,
 }
 
+// ----- Activation gate (approval thresholds) ------------------------------
+
+/// Approval thresholds applied at activate-time, derived from the
+/// operator's [`EngagementConfig`].
+///
+/// Built with [`ApprovalThresholds::from_engagement_config`] (anchored at
+/// `engagement.default_intensity`) and then clamped by a hard floor:
+/// whatever the configuration says, `ActiveExploit` and `RedTeam`
+/// engagements (`ScanIntensity::requires_dual_approval`) never need fewer
+/// than [`ActivationGate::DUAL_APPROVAL_FLOOR`] unique approvals. A
+/// misconfigured `1` (e.g. `default_intensity: aggressive`, which makes
+/// the derived `active_exploit` threshold 1) therefore fails closed
+/// instead of silently turning the four-eyes control into a one-person
+/// activation.
+///
+/// Tiers below the dual-approval line are gated only when the configured
+/// threshold is `>= 2`; a threshold of `<= 1` means the activating
+/// operator (who holds `engagements:transition`) is the single sign-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActivationGate {
+    thresholds: ApprovalThresholds,
+}
+
+impl ActivationGate {
+    /// Minimum unique approvals for any dual-approval tier, regardless of
+    /// configuration.
+    pub(crate) const DUAL_APPROVAL_FLOOR: u32 = 2;
+
+    /// Derive the gate from the operator's engagement configuration.
+    pub(crate) fn from_config(cfg: &EngagementConfig) -> Self {
+        Self::new(ApprovalThresholds::from_engagement_config(cfg))
+    }
+
+    /// Wrap explicit thresholds, enforcing the dual-approval floor.
+    pub(crate) fn new(mut thresholds: ApprovalThresholds) -> Self {
+        for (tier, slot) in [
+            ("active_exploit", &mut thresholds.active_exploit),
+            ("red_team", &mut thresholds.red_team),
+        ] {
+            if *slot < Self::DUAL_APPROVAL_FLOOR {
+                tracing::warn!(
+                    tier,
+                    configured = *slot,
+                    floor = Self::DUAL_APPROVAL_FLOOR,
+                    "engagement approval threshold below the dual-approval floor; clamping"
+                );
+                *slot = Self::DUAL_APPROVAL_FLOOR;
+            }
+        }
+        Self { thresholds }
+    }
+
+    /// Unique approvals required before an engagement with this ceiling
+    /// may activate, or `None` when activation is single-operator.
+    pub(crate) fn required_approvals(&self, intensity: ScanIntensity) -> Option<u32> {
+        let configured = self.thresholds.for_intensity(intensity);
+        if intensity.requires_dual_approval() {
+            Some(configured.max(Self::DUAL_APPROVAL_FLOOR))
+        } else if configured >= 2 {
+            Some(configured)
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for ActivationGate {
+    /// Strictest built-in chain (anchored at `passive`): `ActiveExploit`
+    /// needs 2, `RedTeam` 3. Used by tests and callers without config.
+    fn default() -> Self {
+        Self::new(ApprovalThresholds {
+            theoretical: 1,
+            passive_validation: 1,
+            safe_interactive: 1,
+            active_exploit: 2,
+            red_team: 3,
+        })
+    }
+}
+
+// ----- Audit hook ---------------------------------------------------------
+
+/// Audit sink for engagement approval-ledger events.
+///
+/// Every event is emitted as a structured `tracing` record on target
+/// `audit.engagement` and, when a recorder is wired (the composition root
+/// always does), appended to the shared hash-chained sx-audit trail — the
+/// same sink the `/v1/audit*` query endpoints read. An append failure is
+/// logged but never undoes the already-persisted ledger change.
+#[derive(Clone, Default)]
+pub(crate) struct EngagementAudit {
+    recorder: Option<Arc<RecordAuditEventUseCase>>,
+}
+
+impl std::fmt::Debug for EngagementAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngagementAudit")
+            .field("chained", &self.recorder.is_some())
+            .finish()
+    }
+}
+
+impl EngagementAudit {
+    pub(crate) fn new(recorder: Option<Arc<RecordAuditEventUseCase>>) -> Self {
+        Self { recorder }
+    }
+
+    async fn record(
+        &self,
+        e: &Engagement,
+        actor: &str,
+        action: AuditAction,
+        after: serde_json::Value,
+    ) {
+        tracing::info!(
+            target: "audit.engagement",
+            tenant_id = %e.tenant_id,
+            engagement_id = %e.id,
+            actor = %actor,
+            action = ?action,
+            detail = %after,
+            "engagement audit event"
+        );
+        let Some(recorder) = self.recorder.as_ref() else {
+            return;
+        };
+        let evt = NewAuditEvent {
+            tenant_id: e.tenant_id,
+            actor: Actor {
+                kind: ActorKind::User,
+                id: actor.to_owned(),
+                ip: None,
+                user_agent: None,
+            },
+            action,
+            resource_kind: "engagement".to_owned(),
+            resource_id: e.id.to_string(),
+            before: None,
+            after: Some(after),
+            request_id: String::new(),
+            ts: None,
+        };
+        if let Err(err) = recorder.record(evt).await {
+            tracing::warn!(
+                target: "audit.engagement",
+                error = %err,
+                engagement_id = %e.id,
+                "sx-audit append failed for engagement event; change still applied"
+            );
+        }
+    }
+}
+
 /// Build the engagement bundle. The repository is process-local; the kill
 /// switch may be Redis-backed when `external_kill_switch` is `Some`,
 /// otherwise an in-process [`InMemoryKillSwitch`] is used.
+///
+/// `gate` carries the operator-configured approval thresholds (see
+/// [`ActivationGate`]); `audit` receives approval-ledger events.
 pub(crate) fn build(
     external_kill_switch: Option<Arc<dyn KillSwitch>>,
     repo: Arc<dyn EngagementRepository>,
+    gate: ActivationGate,
+    audit: EngagementAudit,
 ) -> EngagementBundle {
     let clock = Arc::new(SystemClock);
     let create_uc = Arc::new(CreateEngagementUseCase::new(
@@ -86,12 +247,16 @@ pub(crate) fn build(
 
     let transitions: Arc<dyn EngagementTransitionPort> = Arc::new(EngagementTransitionAdapter {
         repo: Arc::clone(&repo),
+        gate,
+        audit: audit.clone(),
     });
 
     EngagementBundle {
         service: Arc::new(EngagementAdapter {
             create_uc,
             repo: Arc::clone(&repo),
+            gate,
+            audit,
         }),
         transitions,
         kill_switch: Arc::new(KillSwitchAdapter {
@@ -108,6 +273,8 @@ pub(crate) fn build(
 struct EngagementAdapter {
     create_uc: Arc<CreateEngagementUseCase>,
     repo: Arc<dyn EngagementRepository>,
+    gate: ActivationGate,
+    audit: EngagementAudit,
 }
 
 #[async_trait]
@@ -115,6 +282,7 @@ impl EngagementServicePort for EngagementAdapter {
     async fn create(
         &self,
         tenant_id: &str,
+        actor: &str,
         req: CreateEngagementView,
     ) -> Result<EngagementView, EngagementPortError> {
         let tenant = parse_tenant(tenant_id)?;
@@ -144,6 +312,9 @@ impl EngagementServicePort for EngagementAdapter {
             window_start: now,
             window_end,
             max_intensity,
+            // Four-eyes: the authenticated creator can never approve this
+            // engagement (see `Engagement::record_approval`).
+            created_by: Some(actor.trim().to_owned()).filter(|a| !a.is_empty()),
         };
         let resp = self.create_uc.execute(request).await.map_err(domain_err)?;
         let engagement = self
@@ -154,7 +325,7 @@ impl EngagementServicePort for EngagementAdapter {
             .ok_or_else(|| {
                 EngagementPortError::Internal("engagement disappeared after create".into())
             })?;
-        Ok(to_view(&engagement, req.description))
+        Ok(to_view(&engagement, req.description, &self.gate))
     }
 
     async fn list(
@@ -170,7 +341,7 @@ impl EngagementServicePort for EngagementAdapter {
             .await
             .map_err(|e| EngagementPortError::Internal(e.to_string()))?
             .into_iter()
-            .map(|e| to_view(&e, None))
+            .map(|e| to_view(&e, None, &self.gate))
             .collect())
     }
 
@@ -183,25 +354,90 @@ impl EngagementServicePort for EngagementAdapter {
             .await
             .map_err(|e| EngagementPortError::Internal(e.to_string()))?;
         maybe
-            .map(|e| to_view(&e, None))
+            .map(|e| to_view(&e, None, &self.gate))
             .ok_or(EngagementPortError::NotFound)
     }
 
+    /// Patch name / scope / intensity ceiling.
+    ///
+    /// Scope and ceiling are authorization-relevant: they may only change
+    /// while the engagement is `Draft` (409 otherwise), and any actual
+    /// change discards the approval ledger so a re-scoped engagement can
+    /// never activate on approvals granted for a different scope or tier.
+    /// `status` is ignored (transitions have dedicated endpoints) and
+    /// `description` is not persisted on the aggregate.
     async fn update(
         &self,
         tenant_id: &str,
         id: &str,
-        _req: UpdateEngagementView,
+        actor: &str,
+        req: UpdateEngagementView,
     ) -> Result<EngagementView, EngagementPortError> {
-        // Phase 1.5 will expose status transition + name patch use cases.
         let tenant = parse_tenant(tenant_id)?;
         let eid = parse_engagement_id(id)?;
-        self.repo
+        let mut engagement = self
+            .repo
             .find_by_id(tenant, eid)
             .await
-            .map_err(|e| EngagementPortError::Internal(e.to_string()))?
-            .map(|e| to_view(&e, None))
-            .ok_or(EngagementPortError::NotFound)
+            .map_err(domain_err)?
+            .ok_or(EngagementPortError::NotFound)?;
+        let now = OffsetDateTime::now_utc();
+
+        let mut renamed = false;
+        if let Some(name) = req.name.as_deref() {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(EngagementPortError::Invalid(
+                    "engagement name is empty".into(),
+                ));
+            }
+            if name != engagement.name {
+                engagement.name = name.to_owned();
+                renamed = true;
+            }
+        }
+
+        let new_scope = req.scopes.as_deref().map(parse_scope).transpose()?;
+        let new_intensity = req.max_intensity.map(intensity_from_view);
+        let before_scope: Vec<String> = engagement.scope.iter().map(scope_to_string).collect();
+        let before_intensity = engagement.max_intensity;
+        let cleared = engagement
+            .amend_authorization(new_scope, new_intensity, now)
+            .map_err(|e| match e {
+                EngagementError::InvalidStateTransition { from, .. } => {
+                    EngagementPortError::Conflict(format!(
+                        "scope and max_intensity can only be changed while the engagement \
+                         is in draft (status: {from})"
+                    ))
+                }
+                other => domain_err(other),
+            })?;
+        let rescoped = engagement.max_intensity != before_intensity || cleared > 0 || {
+            let after: Vec<String> = engagement.scope.iter().map(scope_to_string).collect();
+            after != before_scope
+        };
+
+        if renamed || rescoped {
+            engagement.updated_at = now;
+            self.repo.update(&engagement).await.map_err(domain_err)?;
+        }
+        if rescoped {
+            self.audit
+                .record(
+                    &engagement,
+                    actor,
+                    AuditAction::ScopeMutated,
+                    serde_json::json!({
+                        "scopes_before": before_scope,
+                        "scopes_after": engagement.scope.iter().map(scope_to_string).collect::<Vec<_>>(),
+                        "max_intensity_before": before_intensity.to_string(),
+                        "max_intensity_after": engagement.max_intensity.to_string(),
+                        "approvals_cleared": cleared,
+                    }),
+                )
+                .await;
+        }
+        Ok(to_view(&engagement, None, &self.gate))
     }
 }
 
@@ -243,6 +479,8 @@ impl KillSwitchPort for KillSwitchAdapter {
 /// `403 Forbidden`.
 struct EngagementTransitionAdapter {
     repo: Arc<dyn EngagementRepository>,
+    gate: ActivationGate,
+    audit: EngagementAudit,
 }
 
 impl EngagementTransitionAdapter {
@@ -267,7 +505,7 @@ impl EngagementTransitionAdapter {
             .transition_to(target, now)
             .map_err(transition_err)?;
         self.repo.update(&engagement).await.map_err(domain_err)?;
-        Ok(to_view(&engagement, None))
+        Ok(to_view(&engagement, None, &self.gate))
     }
 }
 
@@ -285,11 +523,12 @@ impl EngagementTransitionPort for EngagementTransitionAdapter {
         //
         // Dual-approval gate: engagements whose ceiling is `ActiveExploit`
         // or `RedTeam` (`ScanIntensity::requires_dual_approval`) must carry
-        // enough unique approvals before they may go live — the same rule
-        // `sx_engagement::ActivateEngagementUseCase` enforces. Lower tiers
-        // keep the historical single-operator activation (gated only by
-        // the `engagements:transition` permission) because the HTTP API
-        // exposes no approval-recording endpoint yet.
+        // enough unique approvals (recorded via `POST .../approve`) before
+        // they may go live. Thresholds come from the operator config via
+        // `ActivationGate` (floor of 2 for those tiers). Lower tiers keep
+        // single-operator activation (gated only by the
+        // `engagements:transition` permission) unless the config raises
+        // their threshold to 2+.
         let tenant = parse_tenant(tenant_id)?;
         let eid = parse_engagement_id(engagement_id)?;
         let current = self
@@ -298,7 +537,7 @@ impl EngagementTransitionPort for EngagementTransitionAdapter {
             .await
             .map_err(domain_err)?
             .ok_or(EngagementPortError::NotFound)?;
-        check_activation_approvals(&current)?;
+        check_activation_approvals(&current, &self.gate)?;
         self.run_transition(tenant_id, engagement_id, EngagementStatus::Active)
             .await
     }
@@ -379,31 +618,78 @@ impl EngagementTransitionPort for EngagementTransitionAdapter {
         self.run_transition(tenant_id, engagement_id, EngagementStatus::Completed)
             .await
     }
+
+    async fn approve(
+        &self,
+        tenant_id: &str,
+        engagement_id: &str,
+        approver: &str,
+    ) -> Result<EngagementView, EngagementPortError> {
+        let tenant = parse_tenant(tenant_id)?;
+        let eid = parse_engagement_id(engagement_id)?;
+        // Only human IAM principals (UUID subjects) can sign off;
+        // machine-client tokens (`client:<id>`) are refused outright.
+        let Ok(approver_id) = UserId::from_str(approver.trim()) else {
+            tracing::warn!(
+                target: "audit.engagement",
+                tenant_id = %tenant_id,
+                engagement_id = %engagement_id,
+                "approval refused: principal is not a human user id"
+            );
+            return Err(EngagementPortError::Forbidden);
+        };
+        // Tenant-scoped lookup: another tenant's engagement is NotFound.
+        let mut engagement = self
+            .repo
+            .find_by_id(tenant, eid)
+            .await
+            .map_err(domain_err)?
+            .ok_or(EngagementPortError::NotFound)?;
+        let now = OffsetDateTime::now_utc();
+        if let Err(e) = engagement.record_approval(approver_id, now) {
+            tracing::warn!(
+                target: "audit.engagement",
+                tenant_id = %engagement.tenant_id,
+                engagement_id = %engagement.id,
+                approver = %approver_id,
+                reason = %e,
+                "engagement approval refused"
+            );
+            return Err(domain_err(e));
+        }
+        self.repo.update(&engagement).await.map_err(domain_err)?;
+        let have = engagement.unique_approver_count();
+        let need = self.gate.required_approvals(engagement.max_intensity);
+        self.audit
+            .record(
+                &engagement,
+                &approver_id.to_string(),
+                AuditAction::Custom {
+                    code: "engagement.approved".to_owned(),
+                },
+                serde_json::json!({
+                    "approver": approver_id.to_string(),
+                    "max_intensity": engagement.max_intensity.to_string(),
+                    "approvals": have,
+                    "approvals_required": need,
+                }),
+            )
+            .await;
+        Ok(to_view(&engagement, None, &self.gate))
+    }
 }
 
-/// Approval thresholds applied at activate-time.
-///
-/// Equals [`ApprovalThresholds::from_engagement_config`] anchored at the
-/// most conservative `default_intensity` (`passive`): `ActiveExploit` needs
-/// 2 unique approvers, `RedTeam` needs 3. The operator's `EngagementConfig`
-/// is not threaded into this adapter yet, so we fail closed on the strictest
-/// chain rather than a looser one.
-const ACTIVATION_THRESHOLDS: ApprovalThresholds = ApprovalThresholds {
-    theoretical: 1,
-    passive_validation: 1,
-    safe_interactive: 2,
-    active_exploit: 2,
-    red_team: 3,
-};
-
-/// Refuse activation of a dual-approval-tier engagement whose approval
+/// Refuse activation of an approval-gated engagement whose approval
 /// ledger is short. Returns a descriptive `Conflict` (HTTP 409) so the
 /// dashboard can show the operator *why* the engagement did not start.
-fn check_activation_approvals(e: &Engagement) -> Result<(), EngagementPortError> {
-    if !e.max_intensity.requires_dual_approval() {
+fn check_activation_approvals(
+    e: &Engagement,
+    gate: &ActivationGate,
+) -> Result<(), EngagementPortError> {
+    let Some(required_count) = gate.required_approvals(e.max_intensity) else {
         return Ok(());
-    }
-    let policy = ApprovalPolicy::from_thresholds(e.max_intensity, &ACTIVATION_THRESHOLDS);
+    };
+    let policy = ApprovalPolicy { required_count };
     if policy.met(&e.approvals) {
         return Ok(());
     }
@@ -563,7 +849,13 @@ fn parse_scope(scopes: &[String]) -> Result<Vec<ScopeTarget>, EngagementPortErro
     Ok(out)
 }
 
-fn to_view(e: &Engagement, description: Option<String>) -> EngagementView {
+/// Domain → wire projection, including the approval ledger and the number
+/// of approvals the activation gate requires for this ceiling.
+pub(crate) fn to_view(
+    e: &Engagement,
+    description: Option<String>,
+    gate: &ActivationGate,
+) -> EngagementView {
     EngagementView {
         id: e.id.to_string(),
         tenant_id: e.tenant_id.to_string(),
@@ -572,12 +864,25 @@ fn to_view(e: &Engagement, description: Option<String>) -> EngagementView {
         scopes: e.scope.iter().map(scope_to_string).collect(),
         status: status_to_string(e.status).to_owned(),
         max_intensity: Some(intensity_to_view(e.max_intensity)),
+        created_by: e.created_by.clone(),
+        approvals: e
+            .approvals
+            .iter()
+            .map(|a| EngagementApprovalView {
+                approver: a.approver.to_string(),
+                approved_at: a
+                    .approved_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_else(|_| a.approved_at.to_string()),
+            })
+            .collect(),
+        approvals_required: gate.required_approvals(e.max_intensity),
         created_at: e.created_at.to_string(),
         updated_at: e.updated_at.to_string(),
     }
 }
 
-fn scope_to_string(t: &ScopeTarget) -> String {
+pub(crate) fn scope_to_string(t: &ScopeTarget) -> String {
     match t {
         ScopeTarget::Cidr(net) => net.to_string(),
         ScopeTarget::IpV4(ip) => ip.to_string(),
@@ -611,7 +916,7 @@ pub(crate) const fn intensity_to_view(i: ScanIntensity) -> EngagementIntensityVi
     }
 }
 
-const fn status_to_string(s: EngagementStatus) -> &'static str {
+pub(crate) const fn status_to_string(s: EngagementStatus) -> &'static str {
     match s {
         EngagementStatus::Draft => "draft",
         EngagementStatus::Active => "active",
@@ -626,6 +931,7 @@ fn domain_err(e: EngagementError) -> EngagementPortError {
         EngagementError::InvalidInput(m) => EngagementPortError::Invalid(m),
         EngagementError::Repository(m) => EngagementPortError::Dependency(m),
         EngagementError::Internal(m) => EngagementPortError::Internal(m),
+        EngagementError::ApprovalRejected(m) => EngagementPortError::Conflict(m),
         other => EngagementPortError::Internal(other.to_string()),
     }
 }
@@ -715,6 +1021,8 @@ mod tests {
         repo.seed_one(e);
         let adapter = EngagementTransitionAdapter {
             repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
+            gate: ActivationGate::default(),
+            audit: EngagementAudit::default(),
         };
         (
             adapter,
@@ -850,6 +1158,8 @@ mod tests {
         let repo = Arc::new(InMemoryEngagementRepository::default());
         let adapter = EngagementTransitionAdapter {
             repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
+            gate: ActivationGate::default(),
+            audit: EngagementAudit::default(),
         };
         let tenant = fixed_tenant().to_string();
         let id = fixed_engagement_id().to_string();
@@ -880,7 +1190,12 @@ mod tests {
         Arc<dyn EngagementRepository>,
     ) {
         let repo: Arc<dyn EngagementRepository> = Arc::new(InMemoryEngagementRepository::default());
-        let bundle = build(None, Arc::clone(&repo));
+        let bundle = build(
+            None,
+            Arc::clone(&repo),
+            ActivationGate::default(),
+            EngagementAudit::default(),
+        );
         (bundle.service, repo)
     }
 
@@ -910,7 +1225,7 @@ mod tests {
     async fn create_without_max_intensity_defaults_to_safe_interactive() {
         let (svc, repo) = service_with_repo();
         let view = svc
-            .create(&fixed_tenant().to_string(), create_body(None))
+            .create(&fixed_tenant().to_string(), CREATOR, create_body(None))
             .await
             .expect("create");
         assert_eq!(view.status, "draft");
@@ -943,7 +1258,11 @@ mod tests {
         ] {
             let (svc, repo) = service_with_repo();
             let view = svc
-                .create(&fixed_tenant().to_string(), create_body(Some(wire)))
+                .create(
+                    &fixed_tenant().to_string(),
+                    CREATOR,
+                    create_body(Some(wire)),
+                )
                 .await
                 .expect("create");
             assert_eq!(view.max_intensity, Some(wire));
@@ -980,6 +1299,8 @@ mod tests {
         (
             EngagementTransitionAdapter {
                 repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
+                gate: ActivationGate::default(),
+                audit: EngagementAudit::default(),
             },
             tenant,
             id,
@@ -1056,5 +1377,451 @@ mod tests {
         let (adapter, _, id) = adapter_at(EngagementStatus::Active);
         let err = adapter.pause("not-a-uuid", &id).await.unwrap_err();
         assert!(matches!(err, EngagementPortError::Invalid(_)));
+    }
+    // -----------------------------------------------------------------
+    // Approvals — four-eyes ledger via the full bundle (create → approve
+    // → activate), config thresholds + floor, re-scope clears approvals.
+    // -----------------------------------------------------------------
+
+    /// Subject of the principal that creates engagements in these tests.
+    const CREATOR: &str = "0190f5c4-0000-7000-8000-00000000c0de";
+
+    fn user() -> String {
+        UserId::new().to_string()
+    }
+
+    struct Harness {
+        bundle: EngagementBundle,
+        sink: Arc<dyn sx_audit::service::sink::AuditSink>,
+        tenant: String,
+    }
+
+    fn harness(gate: ActivationGate) -> Harness {
+        let repo: Arc<dyn EngagementRepository> = Arc::new(InMemoryEngagementRepository::default());
+        let sink = crate::adapters::audit_query::build(None).sink;
+        let recorder = Arc::new(RecordAuditEventUseCase::new(Arc::clone(&sink)));
+        let bundle = build(None, repo, gate, EngagementAudit::new(Some(recorder)));
+        Harness {
+            bundle,
+            sink,
+            tenant: fixed_tenant().to_string(),
+        }
+    }
+
+    impl Harness {
+        async fn create(&self, intensity: EngagementIntensityView) -> EngagementView {
+            self.bundle
+                .service
+                .create(&self.tenant, CREATOR, create_body(Some(intensity)))
+                .await
+                .expect("create")
+        }
+
+        async fn approve(
+            &self,
+            id: &str,
+            who: &str,
+        ) -> Result<EngagementView, EngagementPortError> {
+            self.bundle.transitions.approve(&self.tenant, id, who).await
+        }
+
+        async fn activate(&self, id: &str) -> Result<EngagementView, EngagementPortError> {
+            self.bundle.transitions.activate(&self.tenant, id).await
+        }
+    }
+
+    fn conflict_msg(e: EngagementPortError) -> String {
+        match e {
+            EngagementPortError::Conflict(m) => m,
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_records_authenticated_creator() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        assert_eq!(v.created_by.as_deref(), Some(CREATOR));
+        assert_eq!(v.approvals_required, Some(2));
+        assert!(v.approvals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn creator_self_approval_is_rejected() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        let msg = conflict_msg(h.approve(&v.id, CREATOR).await.unwrap_err());
+        assert!(msg.contains("four-eyes"), "{msg}");
+        // Upper-case spelling of the same UUID is still the creator.
+        let msg = conflict_msg(h.approve(&v.id, &CREATOR.to_uppercase()).await.unwrap_err());
+        assert!(msg.contains("four-eyes"), "{msg}");
+        let after = h.bundle.service.get(&h.tenant, &v.id).await.unwrap();
+        assert!(after.approvals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn second_approval_by_same_user_is_rejected() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        let approver = user();
+        let first = h.approve(&v.id, &approver).await.expect("first approval");
+        assert_eq!(first.approvals.len(), 1);
+        assert_eq!(first.approvals[0].approver, approver);
+        let msg = conflict_msg(h.approve(&v.id, &approver).await.unwrap_err());
+        assert!(msg.contains("already approved"), "{msg}");
+        // A single approver twice must not unlock activation.
+        assert!(matches!(
+            h.activate(&v.id).await.unwrap_err(),
+            EngagementPortError::Conflict(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_uuid_principal_cannot_approve() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        assert!(matches!(
+            h.approve(&v.id, "client:ci-bot").await.unwrap_err(),
+            EngagementPortError::Forbidden
+        ));
+    }
+
+    #[tokio::test]
+    async fn two_distinct_approvers_activate_active_exploit() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        h.approve(&v.id, &user()).await.expect("approval 1");
+        let msg = conflict_msg(h.activate(&v.id).await.unwrap_err());
+        assert!(
+            msg.contains("requires 2 unique approvals (1 on file)"),
+            "{msg}"
+        );
+        let v2 = h.approve(&v.id, &user()).await.expect("approval 2");
+        assert_eq!(v2.approvals.len(), 2);
+        let active = h.activate(&v.id).await.expect("activate");
+        assert_eq!(active.status, "active");
+        // No approvals after activation.
+        let msg = conflict_msg(h.approve(&v.id, &user()).await.unwrap_err());
+        assert!(msg.contains("only draft"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn red_team_needs_three_approvals() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::RedTeam).await;
+        assert_eq!(v.approvals_required, Some(3));
+        for _ in 0..2 {
+            h.approve(&v.id, &user()).await.expect("approval");
+        }
+        let msg = conflict_msg(h.activate(&v.id).await.unwrap_err());
+        assert!(
+            msg.contains("requires 3 unique approvals (2 on file)"),
+            "{msg}"
+        );
+        h.approve(&v.id, &user()).await.expect("approval 3");
+        assert_eq!(h.activate(&v.id).await.expect("activate").status, "active");
+    }
+
+    #[tokio::test]
+    async fn approving_terminal_engagement_is_conflict() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        h.bundle
+            .transitions
+            .abort(&h.tenant, &v.id, "cancelled")
+            .await
+            .expect("abort");
+        let msg = conflict_msg(h.approve(&v.id, &user()).await.unwrap_err());
+        assert!(msg.contains("only draft"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn cross_tenant_approval_is_not_found() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        let other_tenant = TenantId::new().to_string();
+        assert!(matches!(
+            h.bundle
+                .transitions
+                .approve(&other_tenant, &v.id, &user())
+                .await
+                .unwrap_err(),
+            EngagementPortError::NotFound
+        ));
+        // And the real tenant's ledger is untouched.
+        let after = h.bundle.service.get(&h.tenant, &v.id).await.unwrap();
+        assert!(after.approvals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_engagement_without_creator_cannot_be_approved() {
+        let repo = Arc::new(InMemoryEngagementRepository::default());
+        let mut e = sample_engagement();
+        e.max_intensity = ScanIntensity::ActiveExploit;
+        repo.seed_one(e);
+        let bundle = build(
+            None,
+            Arc::clone(&repo) as Arc<dyn EngagementRepository>,
+            ActivationGate::default(),
+            EngagementAudit::default(),
+        );
+        let msg = conflict_msg(
+            bundle
+                .transitions
+                .approve(
+                    &fixed_tenant().to_string(),
+                    &fixed_engagement_id().to_string(),
+                    &user(),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(msg.contains("no recorded creator"), "{msg}");
+    }
+
+    fn patch(
+        scopes: Option<Vec<&str>>,
+        max_intensity: Option<EngagementIntensityView>,
+    ) -> UpdateEngagementView {
+        UpdateEngagementView {
+            name: None,
+            description: None,
+            status: None,
+            scopes: scopes.map(|v| v.into_iter().map(str::to_owned).collect()),
+            max_intensity,
+        }
+    }
+
+    #[tokio::test]
+    async fn scope_update_clears_approvals() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        h.approve(&v.id, &user()).await.unwrap();
+        h.approve(&v.id, &user()).await.unwrap();
+        let updated = h
+            .bundle
+            .service
+            .update(
+                &h.tenant,
+                &v.id,
+                CREATOR,
+                patch(Some(vec!["10.0.0.0/24"]), None),
+            )
+            .await
+            .expect("re-scope");
+        assert_eq!(updated.scopes, vec!["10.0.0.0/24".to_owned()]);
+        assert!(
+            updated.approvals.is_empty(),
+            "stale approvals must be dropped"
+        );
+        // Stale approvals no longer unlock activation.
+        assert!(matches!(
+            h.activate(&v.id).await.unwrap_err(),
+            EngagementPortError::Conflict(_)
+        ));
+        // The re-scope is on the audit chain.
+        let last = h
+            .sink
+            .last_entry_for_tenant(fixed_tenant())
+            .await
+            .unwrap()
+            .expect("audit entry");
+        assert_eq!(last.action, AuditAction::ScopeMutated);
+        assert_eq!(last.actor.id, CREATOR);
+        assert_eq!(last.after.as_ref().unwrap()["approvals_cleared"], 2);
+    }
+
+    #[tokio::test]
+    async fn intensity_update_clears_approvals_and_raises_requirement() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        h.approve(&v.id, &user()).await.unwrap();
+        h.approve(&v.id, &user()).await.unwrap();
+        let updated = h
+            .bundle
+            .service
+            .update(
+                &h.tenant,
+                &v.id,
+                CREATOR,
+                patch(None, Some(EngagementIntensityView::RedTeam)),
+            )
+            .await
+            .expect("raise ceiling");
+        assert_eq!(
+            updated.max_intensity,
+            Some(EngagementIntensityView::RedTeam)
+        );
+        assert_eq!(updated.approvals_required, Some(3));
+        assert!(updated.approvals.is_empty());
+        assert!(h.activate(&v.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unchanged_scope_update_keeps_approvals() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        h.approve(&v.id, &user()).await.unwrap();
+        let updated = h
+            .bundle
+            .service
+            .update(
+                &h.tenant,
+                &v.id,
+                CREATOR,
+                patch(
+                    Some(vec!["example.com"]),
+                    Some(EngagementIntensityView::ActiveExploit),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.approvals.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rescoping_active_engagement_is_conflict() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::SafeInteractive).await;
+        h.activate(&v.id).await.expect("activate");
+        let msg = conflict_msg(
+            h.bundle
+                .service
+                .update(
+                    &h.tenant,
+                    &v.id,
+                    CREATOR,
+                    patch(None, Some(EngagementIntensityView::RedTeam)),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(
+            msg.contains("only be changed while the engagement is in draft"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_is_recorded_on_audit_chain() {
+        let h = harness(ActivationGate::default());
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        let approver = user();
+        h.approve(&v.id, &approver).await.unwrap();
+        let last = h
+            .sink
+            .last_entry_for_tenant(fixed_tenant())
+            .await
+            .unwrap()
+            .expect("audit entry");
+        assert_eq!(
+            last.action,
+            AuditAction::Custom {
+                code: "engagement.approved".into()
+            }
+        );
+        assert_eq!(last.actor.id, approver);
+        assert_eq!(last.resource_id, v.id);
+    }
+
+    fn cfg(default: sx_config::schema::engagement::Intensity) -> EngagementConfig {
+        EngagementConfig {
+            max_concurrent: 4,
+            default_intensity: default,
+            kill_switch_channel: "sx:kill".into(),
+            killswitch_watchdog_interval: std::time::Duration::from_secs(5),
+            global_denylist: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn gate_from_shipped_default_config() {
+        use sx_config::schema::engagement::Intensity;
+        let gate = ActivationGate::from_config(&cfg(Intensity::Normal));
+        assert_eq!(gate.required_approvals(ScanIntensity::Theoretical), None);
+        assert_eq!(
+            gate.required_approvals(ScanIntensity::SafeInteractive),
+            None
+        );
+        assert_eq!(
+            gate.required_approvals(ScanIntensity::ActiveExploit),
+            Some(2)
+        );
+        assert_eq!(gate.required_approvals(ScanIntensity::RedTeam), Some(3));
+    }
+
+    #[test]
+    fn gate_honours_config_for_lower_tiers() {
+        use sx_config::schema::engagement::Intensity;
+        // default_intensity=passive ⇒ safe_interactive sits above the
+        // operator's default and needs 2 approvals per the config chain.
+        let gate = ActivationGate::from_config(&cfg(Intensity::Passive));
+        assert_eq!(
+            gate.required_approvals(ScanIntensity::SafeInteractive),
+            Some(2)
+        );
+        assert_eq!(
+            gate.required_approvals(ScanIntensity::PassiveValidation),
+            None
+        );
+    }
+
+    #[test]
+    fn gate_floor_clamps_misconfigured_dual_tiers() {
+        use sx_config::schema::engagement::Intensity;
+        // default_intensity=aggressive derives active_exploit = 1; the
+        // floor must lift it back to 2.
+        let derived = ApprovalThresholds::from_engagement_config(&cfg(Intensity::Aggressive));
+        assert_eq!(derived.active_exploit, 1, "precondition: config derives 1");
+        let gate = ActivationGate::from_config(&cfg(Intensity::Aggressive));
+        assert_eq!(
+            gate.required_approvals(ScanIntensity::ActiveExploit),
+            Some(2)
+        );
+        // Explicit thresholds of 0 / 1 are clamped too.
+        let gate = ActivationGate::new(ApprovalThresholds {
+            theoretical: 0,
+            passive_validation: 0,
+            safe_interactive: 0,
+            active_exploit: 0,
+            red_team: 1,
+        });
+        assert_eq!(
+            gate.required_approvals(ScanIntensity::ActiveExploit),
+            Some(2)
+        );
+        assert_eq!(gate.required_approvals(ScanIntensity::RedTeam), Some(2));
+        assert_eq!(
+            gate.required_approvals(ScanIntensity::SafeInteractive),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn misconfigured_threshold_still_needs_two_approvers() {
+        use sx_config::schema::engagement::Intensity;
+        let h = harness(ActivationGate::from_config(&cfg(Intensity::Aggressive)));
+        let v = h.create(EngagementIntensityView::ActiveExploit).await;
+        assert_eq!(v.approvals_required, Some(2));
+        h.approve(&v.id, &user()).await.unwrap();
+        let msg = conflict_msg(h.activate(&v.id).await.unwrap_err());
+        assert!(msg.contains("requires 2 unique approvals"), "{msg}");
+        h.approve(&v.id, &user()).await.unwrap();
+        assert_eq!(h.activate(&v.id).await.unwrap().status, "active");
+    }
+
+    #[tokio::test]
+    async fn config_threshold_gates_safe_interactive_when_default_is_passive() {
+        use sx_config::schema::engagement::Intensity;
+        let h = harness(ActivationGate::from_config(&cfg(Intensity::Passive)));
+        let v = h.create(EngagementIntensityView::SafeInteractive).await;
+        assert_eq!(v.approvals_required, Some(2));
+        assert!(matches!(
+            h.activate(&v.id).await.unwrap_err(),
+            EngagementPortError::Conflict(_)
+        ));
+        h.approve(&v.id, &user()).await.unwrap();
+        h.approve(&v.id, &user()).await.unwrap();
+        assert_eq!(h.activate(&v.id).await.unwrap().status, "active");
     }
 }
