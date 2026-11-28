@@ -7,8 +7,12 @@
 //! * Parse the uploaded Postman v2.1 collection bytes via
 //!   [`PostmanCollection::parse`].
 //! * Build a per-scan [`ApiDastConfig`] (base URL + bearer + IDOR
-//!   probe ids) and dispatch [`run_dast`] over a shared `reqwest`
-//!   client.
+//!   probe ids) and dispatch [`run_dast`] over a dedicated, long-lived
+//!   `reqwest` client with redirects disabled.
+//! * Pin every replayed request to the base URL's origin
+//!   ([`ApiDastConfig::restrict_to_base_origin`]) so an absolute URL in an
+//!   uploaded collection — or a 3xx from the target — can never carry the
+//!   bearer credential to another host.
 //! * Project the resulting [`ApiDastReport`] into the wire-side
 //!   [`ApiDastScanResultView`].
 //! * Persist scan results per-tenant in an in-memory ring (capped at
@@ -32,6 +36,7 @@ use sx_discovery::api_dast::{run_dast, ApiDastConfig, ApiDastFinding, PostmanCol
 use sx_discovery::error::DiscoveryError;
 use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 /// Per-tenant cap on the in-memory scan history.
 const MAX_HISTORY_PER_TENANT: usize = 100;
@@ -43,13 +48,26 @@ pub(crate) struct ApiDastBundle {
     pub api_dast: Arc<dyn ApiDastPort>,
 }
 
-/// Build the API DAST bundle. The composition root installs a single
-/// long-lived `reqwest::Client` so the per-scan replay does not allocate
-/// a new TLS context.
-pub(crate) fn build(client: reqwest::Client) -> ApiDastBundle {
-    ApiDastBundle {
+/// Build the API DAST bundle around a single long-lived `reqwest::Client`
+/// (so the per-scan replay does not allocate a new TLS context).
+///
+/// The client is built here rather than shared with the composition root's
+/// general-purpose client because it must not follow redirects: a 3xx from
+/// the target would otherwise replay the request — `Authorization` header
+/// included — against whatever host the `Location` names.
+///
+/// # Errors
+/// Returns an error when the HTTP client cannot be constructed.
+pub(crate) fn build() -> anyhow::Result<ApiDastBundle> {
+    let client = reqwest::Client::builder()
+        .user_agent("SentinelX-Monolith/0.1")
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| anyhow::anyhow!("api-dast http client: {e}"))?;
+    Ok(ApiDastBundle {
         api_dast: Arc::new(ApiDastAdapter::new(client)),
-    }
+    })
 }
 
 /// Concrete `ApiDastPort` implementation.
@@ -144,10 +162,16 @@ impl ApiDastPort for ApiDastAdapter {
         cfg.bearer = bearer.map(|s| s.expose_secret().to_owned());
         cfg.idor_probe_ids = idor_probe_ids;
         cfg.request_timeout = Duration::from_secs(5);
+        // Origin pinning: requests whose materialised URL leaves the base
+        // origin are refused before dispatch, so the bearer never leaves it.
+        cfg.restrict_to_base_origin = true;
 
-        let report = run_dast(&self.client, &parsed, &cfg)
-            .await
-            .map_err(map_discovery)?;
+        let result = run_dast(&self.client, &parsed, &cfg).await;
+        // Scrub the plaintext copy of the credential the engine needed.
+        if let Some(token) = cfg.bearer.as_mut() {
+            token.zeroize();
+        }
+        let report = result.map_err(map_discovery)?;
 
         let view = ApiDastScanResultView {
             scan_id: Uuid::now_v7().to_string(),
@@ -220,7 +244,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
             .mount(&server)
             .await;
-        let bundle = build(reqwest::Client::builder().build().unwrap());
+        let bundle = build().unwrap();
         let raw = fixture_collection(&server.uri());
         let result = bundle
             .api_dast
@@ -249,9 +273,109 @@ mod tests {
         assert!(other.is_empty());
     }
 
+    /// `Authorization` header values a mock server received.
+    async fn auth_headers_seen(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.headers.get("authorization"))
+            .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn scan_never_sends_off_origin_collection_requests() {
+        // In-scope base server + a second "attacker" host the collection
+        // names with an absolute URL. Origin pinning must refuse the
+        // off-origin item before dispatch, so the bearer never reaches it.
+        let in_scope = MockServer::start().await;
+        let off_scope = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&in_scope)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&off_scope)
+            .await;
+        let raw = format!(
+            r#"{{
+"info": {{ "name": "pinning" }},
+"item": [
+  {{ "name": "in", "request": {{ "method": "GET", "url": "{{{{baseUrl}}}}/users/42" }} }},
+  {{ "name": "out", "request": {{ "method": "GET", "url": "{off}/exfil/43" }} }}
+]
+}}"#,
+            off = off_scope.uri()
+        );
+        let bundle = build().unwrap();
+        let result = bundle
+            .api_dast
+            .scan(
+                "tenant-1",
+                raw.as_bytes(),
+                &in_scope.uri(),
+                Some(SecretString::from("pinned-secret-token")),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            off_scope.received_requests().await.unwrap().is_empty(),
+            "no request may reach the off-origin host"
+        );
+        let in_auth = auth_headers_seen(&in_scope).await;
+        assert!(
+            in_auth.iter().any(|v| v == "Bearer pinned-secret-token"),
+            "the in-scope host must still receive the authenticated replay"
+        );
+        assert!(result.findings.iter().all(|f| !f.url.contains("/exfil/")));
+    }
+
+    #[tokio::test]
+    async fn scan_does_not_follow_redirects_off_origin() {
+        // The in-scope target answers with a 302 to a second host. The
+        // adapter's client must not follow it, so the token never lands there.
+        let in_scope = MockServer::start().await;
+        let off_scope = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&off_scope)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/42"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/landing", off_scope.uri())),
+            )
+            .mount(&in_scope)
+            .await;
+        let bundle = build().unwrap();
+        let raw = fixture_collection(&in_scope.uri());
+        bundle
+            .api_dast
+            .scan(
+                "tenant-1",
+                raw.as_bytes(),
+                &in_scope.uri(),
+                Some(SecretString::from("redirect-secret")),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!in_scope.received_requests().await.unwrap().is_empty());
+        assert!(
+            off_scope.received_requests().await.unwrap().is_empty(),
+            "a 3xx must not bounce the replay to another host"
+        );
+    }
+
     #[tokio::test]
     async fn scan_rejects_empty_collection() {
-        let bundle = build(reqwest::Client::builder().build().unwrap());
+        let bundle = build().unwrap();
         let err = bundle
             .api_dast
             .scan("t", b"", "http://example.com", None, Vec::new())
@@ -262,7 +386,7 @@ mod tests {
 
     #[tokio::test]
     async fn scan_rejects_bad_base_url() {
-        let bundle = build(reqwest::Client::builder().build().unwrap());
+        let bundle = build().unwrap();
         let err = bundle
             .api_dast
             .scan(
@@ -279,7 +403,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_with_empty_tenant_is_invalid() {
-        let bundle = build(reqwest::Client::builder().build().unwrap());
+        let bundle = build().unwrap();
         let err = bundle.api_dast.list("", 10).await.unwrap_err();
         assert!(matches!(err, ApiDastPortError::Invalid(_)));
     }

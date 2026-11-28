@@ -971,10 +971,10 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     } else {
         k8s_admission::build()
     };
-    // P2-013 — API DAST (Postman collection replay). Reuses the
-    // long-lived `phase3_http` client so the replay engine does not
-    // allocate a new TLS context per scan.
-    let api_dast_bundle = api_dast::build(phase3_http.clone());
+    // P2-013 — API DAST (Postman collection replay). Owns a dedicated
+    // long-lived no-redirect client (a followed 3xx could carry the
+    // bearer off-origin) and pins every replay to the base URL origin.
+    let api_dast_bundle = api_dast::build()?;
     // P3-006 — Threat-hunting KQL/SPL-like query surface. The bundle
     // installs a `NullExecutor` until the shared ClickHouse HTTP client
     // is plumbed through; the parser + compiler + audit pipeline is

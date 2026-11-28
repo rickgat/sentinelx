@@ -351,6 +351,34 @@ pub trait FindingRepositoryPort: Send + Sync {
     ///   violated (lock poisoning in-memory; row-decode failure in
     ///   Postgres).
     async fn insert(&self, view: FindingView) -> Result<FindingView, EngagementPortError>;
+
+    /// Record that an already-persisted finding was observed again at `at`
+    /// (e.g. a re-run scan re-derived the same finding id).
+    ///
+    /// Only the finding's last-seen timestamp moves, and only forward —
+    /// an `at` older than the stored value is a no-op. Status, triage /
+    /// resolution timestamps and every other field are left untouched, so
+    /// an operator's triage decision survives re-detection.
+    ///
+    /// The default implementation is a no-op returning `Ok(())` so test
+    /// stubs and read-only adapters stay source-compatible; persistent
+    /// stores and decorators MUST override it (decorators forward).
+    ///
+    /// # Errors
+    ///
+    /// - [`EngagementPortError::NotFound`] — no such finding in the tenant.
+    /// - [`EngagementPortError::Invalid`] — malformed ids (Postgres).
+    /// - [`EngagementPortError::Dependency`] / [`EngagementPortError::Internal`]
+    ///   — backing store failure.
+    async fn touch_last_seen(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        at: time::OffsetDateTime,
+    ) -> Result<(), EngagementPortError> {
+        let _ = (tenant_id, id, at);
+        Ok(())
+    }
 }
 
 /// Tenant repository — used for `/v1/tenants/me` and `/v1/admin/tenants`.
