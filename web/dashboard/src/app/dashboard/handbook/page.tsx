@@ -32,6 +32,7 @@ import {
   Server,
   Zap,
   Bot,
+  Radar,
   UserCheck,
   Cpu,
 } from "lucide-react";
@@ -101,6 +102,7 @@ const SECTIONS = [
   { id: "mod-governance", label: "▸ Compliance & Governance", icon: Gavel, group: true },
   { id: "compliance", label: "Controls", icon: CheckCircle2 },
   { id: "ai-audit", label: "AI Security Audit", icon: Bot },
+  { id: "threat-landscape", label: "Threat Landscape", icon: Radar },
   { id: "evidence", label: "Evidence Collector (WORM)", icon: CheckCircle2 },
   { id: "audit-replay", label: "Audit Replay", icon: Activity },
   { id: "audit-anchor", label: "TSA Audit-Chain Anchoring", icon: Lock },
@@ -871,6 +873,42 @@ export default async function HandbookPage() {
             <li>API: <code>GET /v1/compliance/frameworks/&#123;code&#125;</code> where code is
               <code> pcidss</code>, <code>soc2</code>, <code>iso27001</code>, <code>nist80053</code>,
               <code> cisaws</code>, <code>hipaa</code> (<code>compliance:read</code>).</li>
+          </ul>
+        </Section>
+
+        <Section
+          id="threat-landscape"
+          title="Threat Landscape"
+          icon={Radar}
+          summary="Current (AI-accelerated) attack cases, the attacker's process, our defenses, and this tenant's exposure."
+        >
+          <p className="text-sm">
+            <Link className="text-accent" href="/dashboard/threat-landscape">/dashboard/threat-landscape</Link> —
+            a curated, versioned review of the attack cases organisations face today:
+          </p>
+          <ul className="list-disc pl-5 text-sm space-y-1">
+            <li><b>Case review</b> — what is happening, how AI speeds it up, and publicly reported
+              reference incidents.</li>
+            <li><b>Attacker process</b> — an ordered chain of stages mapped to MITRE ATT&amp;CK /
+              ATLAS techniques, with the detection signals each stage leaves behind.</li>
+            <li><b>Our defense</b> — P0/P1/P2 controls mapped to NIST CSF 2.0 and to the SentinelX
+              module that implements them, graded <code>native</code> / <code>partial</code> /
+              <code> external</code>; every attack stage is broken by at least one defense.</li>
+            <li><b>Our exposure</b> — the tenant&apos;s active findings correlated by CVE, ATT&amp;CK
+              technique, CWE, keyword and CISA KEV flag into a 0–100 score per case.
+              <i> Not observed</i> means no evidence, not safety — validate with Pentest / BAS.</li>
+            <li><b>Validate in SentinelX</b> — each case ships safe, in-platform
+              reproduction steps (read-only scans, engagement-gated pentest/DAST,
+              safe-mode BAS, AI-audit probes, or a tabletop drill) so the team can
+              prove the exposure before an attacker does — never by exploiting
+              production.</li>
+            <li><b>CISO brief</b> — a generated recap per case (executive summary,
+              exposure, correlated findings, and prioritised <i>directives</i> with an
+              owning team + suggested SLA) that prints or downloads as Markdown.</li>
+            <li>API: <code>GET /v1/threat-landscape/cases</code>,
+              <code> /v1/threat-landscape/cases/&#123;id&#125;</code>,
+              <code> /v1/threat-landscape/cases/&#123;id&#125;/report</code>,
+              <code> /v1/threat-landscape/exposure</code> (<code>finding:read</code>).</li>
           </ul>
         </Section>
 

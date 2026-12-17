@@ -1,0 +1,270 @@
+{
+  "id": "infostealer_saas_data_theft",
+  "title": "Infostealer credentials used for mass SaaS and data-platform theft",
+  "category": "data_theft",
+  "severity": "critical",
+  "trend": "rising",
+  "summary": "Infostealer malware on employee and contractor devices (often personal ones) harvests saved passwords and session cookies. Criminals buy these logs and log straight into SaaS and data platforms that lack MFA or network restrictions, then export entire databases for extortion.",
+  "ai_acceleration": "Automated pipelines parse millions of stealer logs, test credentials against corporate SaaS at scale, and use AI to identify which exported datasets are most valuable to extort.",
+  "attacker_objective": "Bulk customer / employee data for extortion and resale.",
+  "targets": [
+    "Cloud data warehouses",
+    "CRM and ticketing SaaS",
+    "Code repositories",
+    "Customer identity stores"
+  ],
+  "public_references": [
+    {
+      "year": 2024,
+      "name": "Snowflake customer tenant campaign (UNC5537)",
+      "detail": "Credentials from infostealer logs, on accounts without MFA, were used to steal data from around 165 organisations including AT&T, Ticketmaster and Santander."
+    },
+    {
+      "year": 2023,
+      "name": "23andMe credential stuffing",
+      "detail": "Reused passwords gave access to accounts whose data-sharing features exposed millions of users' profiles."
+    },
+    {
+      "year": 2025,
+      "name": "Lumma Stealer disruption",
+      "detail": "Microsoft and law enforcement seized thousands of domains of the most prolific infostealer, illustrating the scale of credential harvesting."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Credential Access",
+      "techniques": [
+        "T1555.003",
+        "T1539"
+      ],
+      "attacker_action": "Infostealer on an endpoint (often unmanaged) exfiltrates browser-saved passwords and cookies.",
+      "detection_signals": [
+        "EDR detections of stealer families",
+        "Corporate credentials appearing in stealer-log markets"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Initial Access",
+      "techniques": [
+        "T1078.004",
+        "T1110.004"
+      ],
+      "attacker_action": "Log into SaaS / data platforms with the harvested credentials; stuff reused passwords across services.",
+      "ai_role": "Automated credential validation across thousands of tenants.",
+      "detection_signals": [
+        "Logins from VPS / residential-proxy ranges",
+        "Successful login on a dormant account",
+        "Clients like unusual SQL tools or user agents"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Discovery",
+      "techniques": [
+        "T1087",
+        "T1580"
+      ],
+      "attacker_action": "Enumerate databases, tables, stages and permissions available to the account.",
+      "detection_signals": [
+        "SHOW / LIST metadata queries in bulk",
+        "Access to schemas the user never touched"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Collection & Exfiltration",
+      "techniques": [
+        "T1530",
+        "T1213",
+        "T1567.002"
+      ],
+      "attacker_action": "Create temporary stages and export full tables to attacker-controlled storage.",
+      "detection_signals": [
+        "COPY / export to external stage",
+        "Query result volumes far above baseline"
+      ]
+    },
+    {
+      "order": 5,
+      "phase": "Impact",
+      "techniques": [
+        "T1657"
+      ],
+      "attacker_action": "Extort the organisation and its customers; sell the data if unpaid.",
+      "detection_signals": [
+        "Extortion contact",
+        "Data samples posted on leak sites"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "mfa_all_saas",
+      "title": "Enforce MFA and SSO on every SaaS and data platform — including service and legacy accounts",
+      "description": "Most mass data-theft victims had accounts without MFA. Front every platform with SSO, disable local passwords, and convert human-used service accounts to key-pair or workload identity.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        2
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "SCIM Provisioning + Findings",
+        "route": "/dashboard/scim",
+        "note": "SentinelX tracks MFA-gap findings and deprovisions via SCIM; enforcement is in each SaaS / IdP."
+      }
+    },
+    {
+      "id": "network_policy",
+      "title": "Restrict data platforms to known networks",
+      "description": "Network policies / allowlists on warehouses and admin consoles make stolen credentials useless from attacker infrastructure.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        2,
+        4
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Cloud Inventory / Drift",
+        "route": "/dashboard/cloud",
+        "note": "Detects drift from the network baseline; policy is set in the platform."
+      }
+    },
+    {
+      "id": "managed_device_only",
+      "title": "Allow corporate access only from managed, compliant devices",
+      "description": "Unmanaged personal devices are where stealers live. Gate SaaS access on device posture.",
+      "csf_function": "protect",
+      "priority": "p1",
+      "breaks_stages": [
+        1,
+        2
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Device Trust",
+        "route": "/dashboard/device-trust",
+        "note": "Native for SentinelX; mirror in IdP conditional access."
+      }
+    },
+    {
+      "id": "bulk_export_detection",
+      "title": "Alert on bulk reads and exports",
+      "description": "Baseline query volume and export destinations per identity; page on outliers.",
+      "csf_function": "detect",
+      "priority": "p1",
+      "breaks_stages": [
+        3,
+        4
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "UEBA + Logs (OCSF)",
+        "route": "/dashboard/ueba"
+      }
+    },
+    {
+      "id": "classify_and_dlp",
+      "title": "Classify sensitive data and inspect exports",
+      "description": "Know where PII, secrets and regulated data live and inspect content leaving the platform.",
+      "csf_function": "identify",
+      "priority": "p2",
+      "breaks_stages": [
+        4
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "DLP content inspection",
+        "api": "/v1/dlp/scan"
+      }
+    },
+    {
+      "id": "exfil_playbook",
+      "title": "Practise the data-exfiltration IR playbook",
+      "description": "Rehearse scoping, credential reset, regulator and customer notification timelines.",
+      "csf_function": "respond",
+      "priority": "p2",
+      "breaks_stages": [
+        5
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "IR playbook: data exfiltration",
+        "api": "/v1/ir/playbooks"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "hunt",
+      "title": "Hunt for bulk reads/exports and logins from hosting ranges",
+      "objective": "Prove you can detect stolen-credential logins and mass data export.",
+      "steps": [
+        "Open Logs/Hunt and query for logins from VPS/residential-proxy ASNs on dormant accounts.",
+        "Query for query/export volume far above each identity's baseline.",
+        "Save both as standing detections."
+      ],
+      "expected_result": "Detections for anomalous SaaS logins and bulk export.",
+      "safety": "safe_simulation",
+      "module": "Hunt",
+      "route": "/dashboard/logs",
+      "api": "/v1/hunt/query"
+    },
+    {
+      "method": "scan",
+      "title": "Find MFA-gap and credential findings across accounts",
+      "objective": "Identify the SaaS/data-platform accounts without MFA that stolen credentials would walk into.",
+      "steps": [
+        "Review Findings for MFA-not-enforced and reused/default-credential items.",
+        "Cross-reference SCIM-provisioned accounts.",
+        "Prioritise service and legacy accounts."
+      ],
+      "expected_result": "A ranked list of accounts to put behind SSO/MFA.",
+      "safety": "safe_simulation",
+      "module": "Findings",
+      "route": "/dashboard/findings"
+    },
+    {
+      "method": "bas",
+      "title": "Simulate valid-account use + collection in safe mode",
+      "objective": "Confirm detection when a valid-but-stolen credential is used to enumerate and read data.",
+      "steps": [
+        "Open BAS and run the valid-accounts / collection techniques in safe-simulation mode.",
+        "Watch UEBA and SOC Alerts.",
+        "Confirm the behaviour is flagged."
+      ],
+      "expected_result": "A detection on anomalous valid-account activity.",
+      "safety": "safe_simulation",
+      "module": "BAS Runs",
+      "route": "/dashboard/bas",
+      "api": "/v1/bas/run"
+    }
+  ],
+  "exposure_signals": {
+    "techniques": [
+      "T1078.004",
+      "T1110.004",
+      "T1530",
+      "T1555",
+      "T1567"
+    ],
+    "cwes": [
+      "CWE-308",
+      "CWE-307",
+      "CWE-521",
+      "CWE-284"
+    ],
+    "keywords": [
+      "mfa not enforced",
+      "without mfa",
+      "password policy",
+      "credential stuffing",
+      "default credential",
+      "no network policy",
+      "publicly accessible database"
+    ]
+  }
+}

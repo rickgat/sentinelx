@@ -78,6 +78,7 @@ pub mod soar;
 pub mod soc;
 pub mod tenant;
 pub mod tenants;
+pub mod threat_landscape;
 pub mod twin;
 pub mod ueba;
 pub mod ueba_admin;

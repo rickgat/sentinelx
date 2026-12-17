@@ -1,0 +1,242 @@
+{
+  "id": "oauth_integration_token_abuse",
+  "title": "OAuth and third-party integration token abuse (SaaS supply chain)",
+  "category": "supply_chain",
+  "severity": "critical",
+  "trend": "rising",
+  "summary": "Instead of attacking you, attackers compromise a vendor integration that already holds OAuth tokens into your SaaS — or trick an employee into authorising a malicious connected app. The tokens bypass passwords and MFA and look like legitimate API traffic.",
+  "ai_acceleration": "Stolen data is scanned automatically for more secrets (cloud keys, database tokens) to pivot further, and vishing scripts that convince staff to authorise apps are AI-generated per target.",
+  "attacker_objective": "Bulk export of CRM / support data and harvesting of secrets embedded in it for follow-on attacks.",
+  "targets": [
+    "Salesforce and other CRM",
+    "Support / ticketing platforms",
+    "Email and file-sharing tenants",
+    "Marketing and chat integrations"
+  ],
+  "public_references": [
+    {
+      "year": 2025,
+      "name": "Salesloft Drift OAuth token theft (UNC6395)",
+      "detail": "Stolen OAuth tokens of a chat integration were used to export Salesforce data from hundreds of organisations and search it for AWS keys and other credentials."
+    },
+    {
+      "year": 2025,
+      "name": "Malicious connected-app vishing (UNC6040)",
+      "detail": "Callers posing as IT support persuaded employees to authorise a modified data-loader app, which then exported CRM data."
+    },
+    {
+      "year": 2024,
+      "name": "Midnight Blizzard vs Microsoft",
+      "detail": "A password-sprayed legacy test tenant without MFA was used to abuse OAuth applications and read corporate mailboxes."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Initial Access",
+      "techniques": [
+        "T1199",
+        "T1528"
+      ],
+      "attacker_action": "Compromise a vendor that holds OAuth tokens into many customer tenants, or socially engineer a user into consenting to a malicious app.",
+      "detection_signals": [
+        "New connected-app consent by a non-admin",
+        "Integration token used from a new IP range"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Defense Evasion",
+      "techniques": [
+        "T1550.001"
+      ],
+      "attacker_action": "Use the application access token directly against APIs — no password, no MFA prompt.",
+      "detection_signals": [
+        "API calls from an integration outside its usual hours or volume",
+        "Unusual user agent for a known integration"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Collection",
+      "techniques": [
+        "T1213",
+        "T1530"
+      ],
+      "attacker_action": "Run bulk queries / exports of accounts, contacts, cases and attachments.",
+      "ai_role": "Automated triage of exported data for credentials and high-value records.",
+      "detection_signals": [
+        "Bulk API / export jobs",
+        "Queries spanning every object the token can read"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Credential Access",
+      "techniques": [
+        "T1552.001"
+      ],
+      "attacker_action": "Search exported support cases and notes for API keys, passwords and tokens customers or staff pasted in.",
+      "detection_signals": [
+        "Subsequent use of cloud keys that appeared only in SaaS records"
+      ]
+    },
+    {
+      "order": 5,
+      "phase": "Exfiltration",
+      "techniques": [
+        "T1567"
+      ],
+      "attacker_action": "Move data to attacker storage and pivot with harvested secrets.",
+      "detection_signals": [
+        "Logins with harvested secrets to other services"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "app_consent_governance",
+      "title": "Restrict who can authorise connected apps and review scopes",
+      "description": "Admin-only consent, an allowlist of approved integrations, least-privilege scopes, and quarterly review of every token's last use.",
+      "csf_function": "govern",
+      "priority": "p0",
+      "breaks_stages": [
+        1
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "SaaS admin / IdP consent policy",
+        "note": "Record the review as a compliance control in SentinelX."
+      }
+    },
+    {
+      "id": "token_ip_restriction",
+      "title": "IP-restrict and rotate integration tokens",
+      "description": "Bind integration users to the vendor's published IP ranges and rotate tokens immediately on any vendor incident notice.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        2
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "SaaS platform settings"
+      }
+    },
+    {
+      "id": "no_secrets_in_tickets",
+      "title": "Keep secrets out of tickets, notes and chat",
+      "description": "Scan SaaS records and attachments for credentials and purge them; rotate anything found.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        4
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "DLP content inspection",
+        "api": "/v1/dlp/scan"
+      }
+    },
+    {
+      "id": "api_volume_monitoring",
+      "title": "Monitor integration API volume and export jobs",
+      "description": "Ingest SaaS event logs and alert on bulk queries or exports by integration identities.",
+      "csf_function": "detect",
+      "priority": "p1",
+      "breaks_stages": [
+        2,
+        3
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Logs (OCSF) + UEBA",
+        "route": "/dashboard/logs"
+      }
+    },
+    {
+      "id": "third_party_risk",
+      "title": "Tier vendors by data access and require breach notification SLAs",
+      "description": "Know which vendors hold tokens to which data so you can revoke within minutes of their incident.",
+      "csf_function": "govern",
+      "priority": "p1",
+      "breaks_stages": [
+        1,
+        5
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Compliance controls + evidence",
+        "route": "/dashboard/compliance"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "hunt",
+      "title": "Baseline and alert on integration API volume",
+      "objective": "Prove you can spot an OAuth token used outside its normal hours/volume/geography.",
+      "steps": [
+        "Open Logs/Hunt and query per-integration API call volume and source ASN.",
+        "Flag bulk query/export jobs by integration identities.",
+        "Save as standing detections."
+      ],
+      "expected_result": "A detection that fires when an integration token behaves abnormally.",
+      "safety": "safe_simulation",
+      "module": "Logs (OCSF)",
+      "route": "/dashboard/logs",
+      "api": "/v1/hunt/query"
+    },
+    {
+      "method": "scan",
+      "title": "Scan SaaS records and attachments for embedded secrets",
+      "objective": "Find the API keys/passwords in tickets and notes that an exported dataset would expose.",
+      "steps": [
+        "Point the secret/DLP scan at exported SaaS content (tickets, notes, attachments).",
+        "Review findings for embedded credentials.",
+        "Rotate anything found."
+      ],
+      "expected_result": "Findings for secrets stored in SaaS records, with rotation actions.",
+      "safety": "safe_simulation",
+      "module": "DLP content inspection",
+      "route": "/dashboard/findings",
+      "api": "/v1/dlp/scan"
+    },
+    {
+      "method": "tabletop",
+      "title": "Review connected-app consents and token scopes",
+      "objective": "Confirm only approved, least-privilege integrations hold tokens.",
+      "steps": [
+        "Export the list of connected apps and their scopes and last-use.",
+        "Remove unknown/over-scoped apps.",
+        "Record the review as a compliance control."
+      ],
+      "expected_result": "A reduced, documented set of authorised integrations.",
+      "safety": "tabletop",
+      "module": "Compliance controls",
+      "route": "/dashboard/compliance"
+    }
+  ],
+  "exposure_signals": {
+    "techniques": [
+      "T1199",
+      "T1528",
+      "T1550.001",
+      "T1213"
+    ],
+    "cwes": [
+      "CWE-522",
+      "CWE-312",
+      "CWE-269",
+      "CWE-250"
+    ],
+    "keywords": [
+      "oauth",
+      "refresh token",
+      "access token",
+      "connected app",
+      "excessive scope",
+      "api key in"
+    ]
+  }
+}

@@ -39,6 +39,7 @@ members = [
     "crates/sx-soar",
     "crates/sx-plugins",
     "crates/sx-ir-playbooks",
+    "crates/sx-threat-landscape",
     "crates/sx-runtime",
     "crates/sx-hunt",
     "crates/sx-ueba",
@@ -101,6 +102,7 @@ sx-device-trust = { path = "crates/sx-device-trust" }
 sx-soar = { path = "crates/sx-soar" }
 sx-plugins = { path = "crates/sx-plugins" }
 sx-ir-playbooks = { path = "crates/sx-ir-playbooks" }
+sx-threat-landscape = { path = "crates/sx-threat-landscape" }
 sx-runtime = { path = "crates/sx-runtime" }
 sx-hunt = { path = "crates/sx-hunt" }
 sx-ueba = { path = "crates/sx-ueba" }

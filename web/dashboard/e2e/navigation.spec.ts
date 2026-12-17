@@ -5,7 +5,7 @@ import { ADMIN_USER, login, logout } from "./helpers/auth";
 /**
  * Sidebar navigation smoke test. The admin seed account is the only one
  * that sees every entry (the IAM link is gated by `admin:users`), so we
- * sign in as admin and walk through all 15 items.
+ * sign in as admin and walk through all 16 items.
  *
  * For each item we click it via the sidebar link role and assert the URL
  * matches the expected pathname. This is the canonical regression net
@@ -35,6 +35,13 @@ async function openGroupFor(
   }
 }
 
+// Sidebar links may carry a count badge (e.g. "Findings 3"), so match the
+// label exactly with an optional trailing count instead of `exact: true`.
+function navLinkName(label: string): RegExp {
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${escaped}(\\s+\\d+\\+?(\\s+[a-z ]+)?)?$`);
+}
+
 interface NavCaseGrouped extends NavCase {
   /** Group title in the sidebar (matches the `MODULES` label in `sidebar.tsx`). */
   group?: string;
@@ -56,6 +63,7 @@ const NAV_CASES_GROUPED: ReadonlyArray<NavCaseGrouped> = [
   { label: "Controls", pathname: "/dashboard/compliance", group: "Compliance & Governance" },
   { label: "Safety / Kill-switch", pathname: "/dashboard/safety", group: "Operations" },
   { label: "IAM (Users & Roles)", pathname: "/dashboard/iam", group: "Identity & Access" },
+  { label: "Threat Landscape", pathname: "/dashboard/threat-landscape", group: "Threat Intelligence" },
 ];
 
 test.describe("sidebar navigation", () => {
@@ -67,7 +75,7 @@ test.describe("sidebar navigation", () => {
     await logout(page);
   });
 
-  test("renders all 15 sidebar entries for an admin", async ({ page }) => {
+  test("renders all 16 sidebar entries for an admin", async ({ page }) => {
     await page.goto("/dashboard");
 
     // Expand every group so its children become visible.
@@ -80,7 +88,7 @@ test.describe("sidebar navigation", () => {
 
     for (const item of NAV_CASES_GROUPED) {
       await expect(
-        page.getByRole("link", { name: item.label, exact: true }),
+        page.getByRole("link", { name: navLinkName(item.label) }),
       ).toBeVisible({ timeout: 5_000 });
     }
   });
@@ -92,7 +100,7 @@ test.describe("sidebar navigation", () => {
       if (item.group !== undefined) {
         await openGroupFor(page, item.group);
       }
-      await page.getByRole("link", { name: item.label, exact: true }).click();
+      await page.getByRole("link", { name: navLinkName(item.label) }).click();
 
       // `waitForURL` waits for the SPA navigation to complete without sleeping.
       await page.waitForURL(

@@ -1,0 +1,274 @@
+{
+  "id": "ai_social_engineering_deepfake",
+  "title": "AI-generated phishing, voice cloning and deepfake impersonation",
+  "category": "social_engineering",
+  "severity": "critical",
+  "trend": "rising",
+  "summary": "Attackers use AI to write flawless, personalised lures in any language and to clone executives' voices and faces. Help desks are talked into resetting MFA, and finance staff are talked into wiring money on a 'video call with the CFO'.",
+  "ai_acceleration": "Personalised spear-phishing that once took hours per target is generated in bulk from LinkedIn and breach data. A few seconds of public audio is enough to clone a voice, and real-time video deepfakes defeat 'I saw them on camera' verification.",
+  "attacker_objective": "Credentials and MFA resets for initial access, or direct fraudulent payments (BEC).",
+  "targets": [
+    "IT help desk / service desk",
+    "Finance and treasury",
+    "Executives and their assistants",
+    "HR and recruiting"
+  ],
+  "public_references": [
+    {
+      "year": 2024,
+      "name": "Arup deepfake video call",
+      "detail": "A Hong Kong employee transferred about US$25 million after a video call in which the CFO and colleagues were deepfakes."
+    },
+    {
+      "year": 2023,
+      "name": "MGM Resorts help-desk vishing",
+      "detail": "A phone call impersonating an employee to the IT help desk led to identity takeover, ransomware and days of outage."
+    },
+    {
+      "year": 2025,
+      "name": "UK retail breaches (Marks & Spencer, Co-op)",
+      "detail": "Help-desk social engineering attributed to Scattered Spider-style actors led to ransomware and weeks of disrupted online operations."
+    },
+    {
+      "year": 2025,
+      "name": "FBI warning on AI voice impersonation of officials",
+      "detail": "AI-generated voice messages impersonating senior US officials were used to build rapport and harvest account access."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Reconnaissance",
+      "techniques": [
+        "T1589",
+        "T1591",
+        "T1593"
+      ],
+      "attacker_action": "Harvest org charts, names, roles, voice/video samples and writing style from public sources and prior breaches.",
+      "ai_role": "LLMs build target dossiers and pick the most plausible pretext per person.",
+      "detection_signals": [
+        "Spikes in profile scraping",
+        "Look-alike domain registrations (CT logs)"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Initial Contact",
+      "techniques": [
+        "T1566.002",
+        "T1566.004",
+        "T1598"
+      ],
+      "attacker_action": "Send personalised email, SMS, Teams/Slack messages or place voice calls impersonating colleagues, vendors or IT.",
+      "ai_role": "Flawless grammar, local language, cloned voice and real-time video.",
+      "detection_signals": [
+        "Messages from look-alike domains",
+        "Inbound external Teams/Slack chats",
+        "Calls requesting urgent resets or payments"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Impersonation",
+      "techniques": [
+        "T1656"
+      ],
+      "attacker_action": "Convince the help desk to reset password/MFA, or finance to change bank details / approve a transfer.",
+      "detection_signals": [
+        "MFA reset followed by new device registration",
+        "Vendor bank-detail change requests"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Account Takeover",
+      "techniques": [
+        "T1078",
+        "T1098.005"
+      ],
+      "attacker_action": "Log in with the reset credentials and register the attacker's own MFA device.",
+      "detection_signals": [
+        "New MFA device registered from unusual location",
+        "Login immediately after help-desk reset"
+      ]
+    },
+    {
+      "order": 5,
+      "phase": "Impact",
+      "techniques": [
+        "T1657",
+        "T1114.003"
+      ],
+      "attacker_action": "Redirect payments, set mail-forwarding rules, or hand access to ransomware operators.",
+      "detection_signals": [
+        "New inbox forwarding rules",
+        "Payment to first-time beneficiary"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "helpdesk_verification",
+      "title": "Harden help-desk identity verification",
+      "description": "No MFA or password reset on a phone call alone. Require verification through an independent channel (manager approval, call-back to the number on file, in-person or verified video with liveness).",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        3
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "Service-desk process",
+        "note": "Process control; SentinelX can record it as a compliance control with evidence."
+      }
+    },
+    {
+      "id": "payment_out_of_band",
+      "title": "Out-of-band verification for payments and bank-detail changes",
+      "description": "Any new beneficiary or changed bank detail is verified by a call-back to a pre-registered number and a second approver — regardless of who appears to ask, including on video.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        3,
+        5
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "Finance controls",
+        "route": "/dashboard/compliance",
+        "note": "Track as a governance control in SentinelX Compliance."
+      }
+    },
+    {
+      "id": "phishing_resistant_mfa",
+      "title": "Phishing-resistant MFA (FIDO2 / passkeys) for all users",
+      "description": "Even a successful lure cannot replay a hardware-bound passkey. Remove SMS and voice as recovery methods.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        4
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "MFA (WebAuthn passkeys)",
+        "route": "/dashboard/mfa",
+        "note": "SentinelX enforces passkeys for its own console; enforce org-wide in your IdP."
+      }
+    },
+    {
+      "id": "email_auth",
+      "title": "Enforce DMARC p=reject and monitor look-alike domains",
+      "description": "Stop direct spoofing of your domain and watch certificate transparency for look-alike domains used in lures.",
+      "csf_function": "protect",
+      "priority": "p1",
+      "breaks_stages": [
+        1,
+        2
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Scans (CT monitor, DNS)",
+        "route": "/dashboard/scans",
+        "note": "CT monitoring is native; DMARC policy is set in your DNS."
+      }
+    },
+    {
+      "id": "account_change_detection",
+      "title": "Alert on MFA resets, new devices and forwarding rules",
+      "description": "Correlate help-desk resets with new device registration and mailbox rule creation from identity logs.",
+      "csf_function": "detect",
+      "priority": "p1",
+      "breaks_stages": [
+        4,
+        5
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "UEBA + Logs (OCSF)",
+        "route": "/dashboard/ueba"
+      }
+    },
+    {
+      "id": "deepfake_awareness",
+      "title": "Run deepfake-aware awareness drills",
+      "description": "Train finance, executives' assistants and the help desk with realistic voice and video pretext drills and a 'pause and verify' culture.",
+      "csf_function": "govern",
+      "priority": "p2",
+      "breaks_stages": [
+        2,
+        3
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "Security awareness programme"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "scan",
+      "title": "Watch certificate transparency for look-alike login domains",
+      "objective": "Detect domains an attacker would register to host AI-written lures.",
+      "steps": [
+        "Open Scans and enable the CT monitor for your primary domains.",
+        "Review newly issued certificates for look-alike / typosquat names.",
+        "Alert on matches."
+      ],
+      "expected_result": "A list of suspicious look-alike domains to block in mail/web gateways.",
+      "safety": "safe_simulation",
+      "module": "Scans",
+      "route": "/dashboard/scans"
+    },
+    {
+      "method": "tabletop",
+      "title": "Run a deepfake voice/video pretext drill for help-desk and finance",
+      "objective": "Test whether staff resist an AI-impersonation of an executive demanding an MFA reset or payment.",
+      "steps": [
+        "Script a pretext call/video (authorised, consenting participants only).",
+        "Attempt an MFA reset via help-desk and a bank-detail change via finance.",
+        "Record whether out-of-band verification was enforced."
+      ],
+      "expected_result": "Evidence of whether the 'pause and verify' control held; gaps logged as compliance actions.",
+      "safety": "tabletop",
+      "module": "Compliance controls",
+      "route": "/dashboard/compliance"
+    },
+    {
+      "method": "hunt",
+      "title": "Validate detection of MFA resets and new-device registrations",
+      "objective": "Confirm you can correlate a help-desk reset with an attacker registering their own MFA device.",
+      "steps": [
+        "Open Logs/Hunt and query for MFA reset followed by new device registration from a new location.",
+        "Check UEBA for the same signal.",
+        "Promote to a standing detection."
+      ],
+      "expected_result": "A detection that fires on the account-takeover sequence.",
+      "safety": "safe_simulation",
+      "module": "UEBA",
+      "route": "/dashboard/ueba"
+    }
+  ],
+  "exposure_signals": {
+    "techniques": [
+      "T1566",
+      "T1598",
+      "T1656",
+      "T1657"
+    ],
+    "cwes": [
+      "CWE-290",
+      "CWE-308"
+    ],
+    "keywords": [
+      "dmarc",
+      "spf",
+      "dkim",
+      "email spoofing",
+      "look-alike domain",
+      "lookalike domain",
+      "typosquat domain",
+      "sms otp",
+      "voice otp"
+    ]
+  }
+}

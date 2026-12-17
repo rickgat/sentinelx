@@ -1,0 +1,248 @@
+{
+  "id": "software_supply_chain",
+  "title": "Software supply chain: poisoned packages, worms and AI-hallucinated dependencies",
+  "category": "supply_chain",
+  "severity": "critical",
+  "trend": "rising",
+  "summary": "Attackers hijack maintainer accounts, publish look-alike packages, or plant backdoors through long-term social engineering. Self-propagating worms in package registries steal CI secrets and republish themselves. AI coding assistants that invent non-existent package names give attackers a new typosquatting channel.",
+  "ai_acceleration": "Attackers register the package names LLMs commonly hallucinate ('slopsquatting'), generate convincing malicious packages and READMEs in volume, and use automated secret scanners to weaponise every token a worm steals.",
+  "attacker_objective": "Code execution inside build pipelines and developer machines; theft of cloud and registry credentials; downstream compromise of your customers.",
+  "targets": [
+    "CI/CD pipelines",
+    "Developer workstations",
+    "npm / PyPI / crates.io dependencies",
+    "Container base images"
+  ],
+  "public_references": [
+    {
+      "year": 2024,
+      "name": "xz-utils backdoor (CVE-2024-3094)",
+      "detail": "A multi-year social-engineering takeover of an open-source maintainer role planted an SSH backdoor that was caught just before broad distribution."
+    },
+    {
+      "year": 2025,
+      "name": "npm 'Shai-Hulud' worm",
+      "detail": "A self-replicating npm worm stole registry tokens and cloud secrets from developer and CI environments and republished hundreds of packages."
+    },
+    {
+      "year": 2025,
+      "name": "Phished npm maintainer (chalk / debug)",
+      "detail": "A phishing email to a maintainer led to malicious versions of extremely popular packages that hijacked crypto-wallet transactions."
+    },
+    {
+      "year": 2025,
+      "name": "Package hallucination research ('slopsquatting')",
+      "detail": "Academic research found code-generating LLMs recommend non-existent packages in a significant share of samples — names attackers can register."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Resource Development",
+      "techniques": [
+        "T1195.001",
+        "T1583"
+      ],
+      "attacker_action": "Take over a maintainer account, gain maintainer trust over time, or register typo / hallucinated package names.",
+      "ai_role": "Generates believable packages, docs and contributor personas at scale.",
+      "detection_signals": [
+        "New maintainer on a critical dependency",
+        "Dependency published minutes ago",
+        "Package name not previously used in your org"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Execution",
+      "techniques": [
+        "T1059",
+        "T1204"
+      ],
+      "attacker_action": "Malicious install scripts or build hooks run on developer machines and CI runners.",
+      "detection_signals": [
+        "Install scripts making network calls",
+        "CI job reaching unknown domains"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Credential Access",
+      "techniques": [
+        "T1552.001",
+        "T1552.005"
+      ],
+      "attacker_action": "Harvest registry tokens, cloud keys, SSH keys and CI secrets from environment variables and files.",
+      "detection_signals": [
+        "Reads of ~/.npmrc, ~/.aws, CI secret env in build logs",
+        "Use of CI credentials from outside CI"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Lateral Movement",
+      "techniques": [
+        "T1195.002"
+      ],
+      "attacker_action": "Republish poisoned versions of your own packages or images with the stolen tokens, propagating to your customers.",
+      "detection_signals": [
+        "Package versions published outside the release pipeline",
+        "Unsigned artifacts"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "pin_and_verify",
+      "title": "Pin dependencies with lockfiles and verify provenance",
+      "description": "Lockfile + hash pinning, a cooling-off period for brand-new versions, and provenance / signature verification (Sigstore, npm provenance).",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        1,
+        2
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Scans (SCA + repo SBOM)",
+        "route": "/dashboard/scans",
+        "note": "SentinelX inventories and flags vulnerable components; pinning is enforced in your build."
+      }
+    },
+    {
+      "id": "ci_least_secret",
+      "title": "Short-lived, least-privilege CI credentials and egress control",
+      "description": "Use OIDC workload identity instead of long-lived tokens, scope secrets per job, and restrict CI runner egress to registries you use.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        3,
+        4
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "CI/CD platform"
+      }
+    },
+    {
+      "id": "secret_scanning",
+      "title": "Scan repositories and builds for leaked secrets",
+      "description": "Detect committed credentials and rotate them before an attacker's automated scanner does.",
+      "csf_function": "detect",
+      "priority": "p0",
+      "breaks_stages": [
+        3
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Scans (secret leak / gitleaks)",
+        "route": "/dashboard/scans"
+      }
+    },
+    {
+      "id": "verify_ai_suggestions",
+      "title": "Verify every AI-suggested dependency exists and is reputable",
+      "description": "Block installs of packages that are new, unpopular or absent from your internal mirror; review AI-generated dependency additions in code review.",
+      "csf_function": "govern",
+      "priority": "p1",
+      "breaks_stages": [
+        1
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "Internal package mirror / policy"
+      }
+    },
+    {
+      "id": "sbom_inventory",
+      "title": "Maintain an SBOM to answer 'are we affected?' in minutes",
+      "description": "When the next poisoned package is announced, query the SBOM rather than grepping every repo.",
+      "csf_function": "identify",
+      "priority": "p1",
+      "breaks_stages": [
+        2,
+        4
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Vuln Import + SBOM",
+        "route": "/dashboard/vuln-import"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "scan",
+      "title": "Build an SBOM and scan dependencies, images and secrets",
+      "objective": "Know your components and leaked secrets so you can answer 'are we affected?' in minutes.",
+      "steps": [
+        "Open Scans and run SCA + repo-SBOM over your repos and base images.",
+        "Run the secret scanner across the same sources.",
+        "Import results into Vuln Import for tracking."
+      ],
+      "expected_result": "An SBOM plus findings for vulnerable/poisoned components and leaked CI secrets.",
+      "safety": "safe_simulation",
+      "module": "Scans",
+      "route": "/dashboard/scans"
+    },
+    {
+      "method": "hunt",
+      "title": "Hunt for install-script and CI egress to unknown domains",
+      "objective": "Detect a poisoned package reaching out during install/build.",
+      "steps": [
+        "Open Logs/Hunt and query CI runner egress for unexpected domains during install.",
+        "Flag reads of ~/.npmrc, ~/.aws, CI secret env in build logs.",
+        "Save as standing detections."
+      ],
+      "expected_result": "Detections for malicious install behaviour and secret exfiltration from CI.",
+      "safety": "safe_simulation",
+      "module": "Hunt",
+      "route": "/dashboard/logs",
+      "api": "/v1/hunt/query"
+    },
+    {
+      "method": "tabletop",
+      "title": "Dependency-cooldown and provenance policy check",
+      "objective": "Confirm brand-new and AI-suggested packages cannot enter a build unreviewed.",
+      "steps": [
+        "Verify lockfile + hash pinning and a cooling-off window for new versions.",
+        "Confirm AI-suggested dependencies are reviewed and exist in your mirror.",
+        "Record as a governance control."
+      ],
+      "expected_result": "A documented policy that blocks typosquat/hallucinated packages.",
+      "safety": "tabletop",
+      "module": "Compliance controls",
+      "route": "/dashboard/compliance"
+    }
+  ],
+  "exposure_signals": {
+    "cve_ids": [
+      "CVE-2024-3094"
+    ],
+    "techniques": [
+      "T1195",
+      "T1552.001"
+    ],
+    "cwes": [
+      "CWE-1104",
+      "CWE-1395",
+      "CWE-829",
+      "CWE-494",
+      "CWE-798",
+      "CWE-1357"
+    ],
+    "keywords": [
+      "vulnerable dependency",
+      "outdated dependency",
+      "typosquat",
+      "malicious package",
+      "unpinned",
+      "hardcoded secret",
+      "hard-coded credential",
+      "leaked secret",
+      "secret detected",
+      "outdated library",
+      "vulnerable library",
+      "outdated image"
+    ]
+  }
+}

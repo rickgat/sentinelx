@@ -46,6 +46,7 @@ import {
   Bot,
   Code2,
   HelpCircle,
+  Radar,
 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
@@ -72,7 +73,7 @@ interface NavModule {
 }
 
 /**
- * Menu organised into 8 process-flow modules. Each module groups menus
+ * Menu organised into 9 process-flow modules. Each module groups menus
  * that operators reach for during the same phase of the security workflow.
  */
 const MODULES: ReadonlyArray<NavModule> = [
@@ -88,6 +89,15 @@ const MODULES: ReadonlyArray<NavModule> = [
       { href: "/dashboard/approvals", label: "Approvals", icon: ShieldCheck, badgeKey: "approvalsPending", badgeTone: "warning" },
       { href: "/dashboard/copilot-approvals", label: "Copilot Approvals", icon: ClipboardCheck, badgeKey: "copilotApprovalsPending", badgeTone: "warning" },
       { href: "/dashboard/safety", label: "Safety / Kill-switch", icon: ShieldAlert },
+    ],
+  },
+  {
+    id: "threat-intel",
+    label: "Threat Intelligence",
+    icon: Radar,
+    description: "Current attack cases, attacker process, our defenses and exposure",
+    items: [
+      { href: "/dashboard/threat-landscape", label: "Threat Landscape", icon: Radar, requiresPermission: "finding:read" },
     ],
   },
   {

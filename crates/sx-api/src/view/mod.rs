@@ -63,6 +63,7 @@ pub mod secrets_admin_view;
 pub mod soar_view;
 pub mod soc_view;
 pub mod tenant_view;
+pub mod threat_landscape_view;
 pub mod twin_view;
 pub mod ueba_admin_view;
 pub mod ueba_view;

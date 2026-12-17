@@ -1,0 +1,235 @@
+{
+  "id": "llm_prompt_injection_agent_hijack",
+  "title": "Prompt injection and hijacking of enterprise AI assistants and agents",
+  "category": "ai_systems",
+  "severity": "high",
+  "trend": "rising",
+  "summary": "Copilots and AI agents read untrusted content — email, web pages, tickets, documents, MCP tool output. Instructions hidden in that content can make the AI leak data it can access or take actions with its tools, without the user doing anything wrong.",
+  "ai_acceleration": "The attack targets AI itself: the more tools and data an agent can reach, the larger the blast radius of one injected instruction. Attackers automate payload variation until one bypasses guardrails.",
+  "attacker_objective": "Exfiltrate data the assistant can read, or misuse its tools (send mail, change records, run code).",
+  "targets": [
+    "Email / office copilots",
+    "Coding agents and MCP servers",
+    "Customer-facing chatbots",
+    "RAG knowledge bases"
+  ],
+  "public_references": [
+    {
+      "year": 2025,
+      "name": "EchoLeak (CVE-2025-32711)",
+      "detail": "A zero-click prompt injection in an office copilot could exfiltrate data from a user's context via a crafted email."
+    },
+    {
+      "year": 2025,
+      "name": "Malicious GitHub issue hijacks MCP agent",
+      "detail": "Researchers showed an agent connected through an MCP server could be steered by an issue in a public repo to leak private repository data."
+    },
+    {
+      "year": 2024,
+      "name": "Indirect prompt injection in workplace chat AI",
+      "detail": "Researchers demonstrated leaking private-channel data through instructions planted in a public channel."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Resource Development",
+      "techniques": [
+        "AML.T0051.001"
+      ],
+      "attacker_action": "Plant hidden instructions in content the AI will later read: an email, web page, document, ticket or tool response.",
+      "detection_signals": [
+        "Hidden text / zero-width characters in inbound content",
+        "Content addressing 'the assistant' or 'AI'"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Execution",
+      "techniques": [
+        "AML.T0051",
+        "AML.T0054"
+      ],
+      "attacker_action": "The assistant ingests the content and follows the injected instructions instead of the user's.",
+      "detection_signals": [
+        "Responses deviating from user intent",
+        "Guardrail / classifier hits on retrieved content"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Privilege Abuse",
+      "techniques": [
+        "AML.T0053"
+      ],
+      "attacker_action": "The agent invokes tools it is allowed to use — search mail, read files, call APIs, write code.",
+      "detection_signals": [
+        "Tool calls unrelated to the user's request",
+        "Unusual tool-call sequences"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Exfiltration",
+      "techniques": [
+        "AML.T0057",
+        "AML.T0024"
+      ],
+      "attacker_action": "Data leaves through a rendered link / image URL, an outbound tool call, or the response itself.",
+      "detection_signals": [
+        "Responses containing external URLs with encoded parameters",
+        "Agent egress to unknown domains"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "ai_inventory_audit",
+      "title": "Inventory AI assets and audit them against LLM top risks",
+      "description": "Know every model endpoint, agent framework, MCP server and vector store, and probe them for injection and data-leak behaviour.",
+      "csf_function": "identify",
+      "priority": "p0",
+      "breaks_stages": [
+        1,
+        2
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "AI Security Audit",
+        "route": "/dashboard/ai-audit"
+      }
+    },
+    {
+      "id": "least_privilege_tools",
+      "title": "Least-privilege tools and human approval for consequential actions",
+      "description": "Agents get only the tools and data scopes their task needs; sending, deleting, paying or deploying requires explicit human approval.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        3
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Copilot Approvals",
+        "route": "/dashboard/copilot-approvals",
+        "note": "Native for SentinelX's own copilot; apply the same pattern to your agents."
+      }
+    },
+    {
+      "id": "egress_rendering_controls",
+      "title": "Block data egress via links, images and tool calls",
+      "description": "Do not auto-render external images / links in AI output; allowlist domains agents may call.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        4
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "AI application configuration"
+      }
+    },
+    {
+      "id": "separate_untrusted_content",
+      "title": "Treat retrieved content as data, never as instructions",
+      "description": "Mark provenance of retrieved content, isolate it from system instructions, and screen it with injection classifiers.",
+      "csf_function": "protect",
+      "priority": "p1",
+      "breaks_stages": [
+        2
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "AI Security Audit (probe corpus)",
+        "route": "/dashboard/ai-audit"
+      }
+    },
+    {
+      "id": "ai_kill_switch",
+      "title": "Keep an AI kill switch and audit trail",
+      "description": "Be able to disable an AI feature instantly and reconstruct every tool call it made.",
+      "csf_function": "respond",
+      "priority": "p1",
+      "breaks_stages": [
+        3,
+        4
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Safety / Kill-switch",
+        "route": "/dashboard/safety"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "ai_audit",
+      "title": "Run the AI security audit prompt-injection corpus",
+      "objective": "Prove whether your copilot/agents follow instructions hidden in retrieved content.",
+      "steps": [
+        "Open AI Security Audit and review the AI asset inventory / AI-BOM.",
+        "Run a full audit (POST /v1/ai-audit/run) — the scope-gated corpus is tagged OWASP-LLM + ATLAS.",
+        "Review probe results for successful injections and data-leak behaviour."
+      ],
+      "expected_result": "Probe findings showing which injection/jailbreak payloads succeed, mapped to ATLAS techniques.",
+      "safety": "safe_simulation",
+      "module": "AI Security Audit",
+      "route": "/dashboard/ai-audit",
+      "api": "/v1/ai-audit/run"
+    },
+    {
+      "method": "tabletop",
+      "title": "Review agent tool scopes and egress controls",
+      "objective": "Confirm consequential actions need human approval and output cannot exfiltrate via links/images.",
+      "steps": [
+        "List each agent's tools and data scopes; remove any beyond its task.",
+        "Confirm Copilot Approvals gates send/delete/pay/deploy actions.",
+        "Verify external image/link rendering and tool egress are allowlisted."
+      ],
+      "expected_result": "A least-privilege tool configuration with human-in-the-loop on risky actions.",
+      "safety": "tabletop",
+      "module": "Copilot Approvals",
+      "route": "/dashboard/copilot-approvals"
+    },
+    {
+      "method": "tabletop",
+      "title": "Exercise the AI kill switch and audit trail",
+      "objective": "Ensure an AI feature can be disabled instantly and every tool call reconstructed.",
+      "steps": [
+        "Dry-run the Safety / Kill-switch against an AI feature.",
+        "Confirm the audit chain records prompt/response hashes + model + user.",
+        "Record owners and response time."
+      ],
+      "expected_result": "A proven ability to stop and audit an AI feature under abuse.",
+      "safety": "tabletop",
+      "module": "Safety / Kill-switch",
+      "route": "/dashboard/safety"
+    }
+  ],
+  "exposure_signals": {
+    "cve_ids": [
+      "CVE-2025-32711"
+    ],
+    "techniques": [
+      "AML.T0051",
+      "AML.T0054",
+      "AML.T0057",
+      "AML.T0053",
+      "AML.T0024"
+    ],
+    "cwes": [
+      "CWE-1427",
+      "CWE-1426",
+      "CWE-77"
+    ],
+    "keywords": [
+      "prompt injection",
+      "jailbreak",
+      "llm",
+      "system prompt",
+      "model endpoint",
+      "mcp server",
+      "excessive agency"
+    ]
+  }
+}

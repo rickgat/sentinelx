@@ -1,0 +1,275 @@
+{
+  "id": "ransomware_data_extortion",
+  "title": "Ransomware and data-theft extortion with collapsing dwell time",
+  "category": "extortion",
+  "severity": "critical",
+  "trend": "steady",
+  "summary": "Ransomware crews now steal data first and encrypt second (or skip encryption entirely), often within days of entry. Initial access is bought from brokers or gained via unpatched edge devices and remote access without MFA.",
+  "ai_acceleration": "AI shortens every step: exploit development, internal discovery, choosing which data hurts most, and writing pressure campaigns aimed at customers and regulators.",
+  "attacker_objective": "Ransom payment through operational disruption and threat of data publication.",
+  "targets": [
+    "Healthcare",
+    "Manufacturing",
+    "Retail",
+    "Public sector",
+    "Any organisation with flat networks and weak backups"
+  ],
+  "public_references": [
+    {
+      "year": 2024,
+      "name": "Change Healthcare",
+      "detail": "Attackers entered through a remote-access portal without MFA; the ransomware attack disrupted US claims processing nationwide and exposed data on a huge share of the population."
+    },
+    {
+      "year": 2023,
+      "name": "MOVEit Transfer mass exploitation (CVE-2023-34362)",
+      "detail": "A data-theft-only extortion campaign hit thousands of organisations through one file-transfer zero-day."
+    },
+    {
+      "year": 2024,
+      "name": "CDK Global",
+      "detail": "A ransomware attack on a dealer-software provider disrupted operations at around 15,000 car dealerships."
+    },
+    {
+      "year": 2025,
+      "name": "Jaguar Land Rover",
+      "detail": "A cyberattack halted vehicle production for weeks, showing how IT compromise cascades into operations."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Initial Access",
+      "techniques": [
+        "T1190",
+        "T1133",
+        "T1078"
+      ],
+      "attacker_action": "Exploit edge devices, log into remote access without MFA, or buy access from a broker.",
+      "detection_signals": [
+        "Remote-access logins without MFA",
+        "Logins from known broker infrastructure"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Privilege Escalation & Discovery",
+      "techniques": [
+        "T1068",
+        "T1087",
+        "T1482"
+      ],
+      "attacker_action": "Escalate to domain / cloud admin and map backups, hypervisors and data stores.",
+      "detection_signals": [
+        "New domain admin membership",
+        "Enumeration of backup servers and hypervisors"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Defense Evasion",
+      "techniques": [
+        "T1562.001",
+        "T1070"
+      ],
+      "attacker_action": "Disable EDR, delete logs and shadow copies.",
+      "detection_signals": [
+        "EDR tamper / uninstall events",
+        "Log clearing",
+        "vssadmin / wbadmin deletions"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Exfiltration",
+      "techniques": [
+        "T1048",
+        "T1567.002"
+      ],
+      "attacker_action": "Exfiltrate sensitive data to cloud storage or attacker servers for double extortion.",
+      "detection_signals": [
+        "Large uploads via rclone / cloud-sync tools",
+        "Archive creation in bulk"
+      ]
+    },
+    {
+      "order": 5,
+      "phase": "Impact",
+      "techniques": [
+        "T1486",
+        "T1490"
+      ],
+      "attacker_action": "Encrypt servers and virtualisation hosts simultaneously; publish data if unpaid.",
+      "detection_signals": [
+        "Mass file renames / entropy spikes",
+        "Hypervisor-level encryption",
+        "Ransom notes"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "mfa_remote_access",
+      "title": "MFA on every remote-access path, no exceptions",
+      "description": "VPN, RDP gateways, Citrix, vendor support portals and admin consoles — the single most cited root cause in major ransomware cases.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        1
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Findings + Pentest (validation)",
+        "route": "/dashboard/findings",
+        "note": "SentinelX finds remote access without MFA; enforce it in the access gateway / IdP."
+      }
+    },
+    {
+      "id": "immutable_backups",
+      "title": "Immutable, offline backups with tested restores",
+      "description": "Backups the domain admin cannot delete, plus regular restore drills with measured recovery time.",
+      "csf_function": "recover",
+      "priority": "p0",
+      "breaks_stages": [
+        5
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "Backup platform",
+        "note": "Record restore-test evidence in SentinelX Compliance."
+      }
+    },
+    {
+      "id": "tiered_admin",
+      "title": "Tier admin accounts and segment backups / hypervisors",
+      "description": "Separate admin tiers, privileged access workstations, and isolate backup and virtualisation management networks.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        2
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Attack Graph / Blast Radius / Digital Twin",
+        "route": "/dashboard/twin",
+        "note": "Simulate propagation to prove the segmentation holds."
+      }
+    },
+    {
+      "id": "tamper_detection",
+      "title": "Alert on EDR tampering, log clearing and shadow-copy deletion",
+      "description": "These are near-certain precursors of encryption; automate isolation.",
+      "csf_function": "detect",
+      "priority": "p1",
+      "breaks_stages": [
+        3
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "SOC Alerts + SOAR",
+        "route": "/dashboard/soc"
+      }
+    },
+    {
+      "id": "exfil_detection",
+      "title": "Detect bulk archiving and exfiltration",
+      "description": "Monitor for rclone-style tools and volume anomalies to cloud storage.",
+      "csf_function": "detect",
+      "priority": "p1",
+      "breaks_stages": [
+        4
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "UEBA + DLP",
+        "route": "/dashboard/ueba"
+      }
+    },
+    {
+      "id": "ransomware_playbook",
+      "title": "Exercise the ransomware IR playbook",
+      "description": "Decision rights, isolation steps, communications and regulator timelines rehearsed in advance.",
+      "csf_function": "respond",
+      "priority": "p1",
+      "breaks_stages": [
+        5
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "IR playbook: ransomware",
+        "api": "/v1/ir/playbooks"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "bas",
+      "title": "Run a ransomware-style BAS chain in safe mode",
+      "objective": "Prove detection fires on precursors (EDR tamper, shadow-copy deletion, mass file change) before encryption.",
+      "steps": [
+        "Open BAS → chains and select the ransomware technique set.",
+        "Run in safe-simulation mode via POST /v1/bas/chains (the safety ladder blocks real encryption).",
+        "Confirm SOC Alerts + SOAR respond at each precursor."
+      ],
+      "expected_result": "Detections and an automated containment step on the pre-encryption behaviours.",
+      "safety": "safe_simulation",
+      "module": "BAS Runs",
+      "route": "/dashboard/bas",
+      "api": "/v1/bas/chains"
+    },
+    {
+      "method": "bas",
+      "title": "Validate segmentation with the Digital Twin / blast radius",
+      "objective": "Show a compromised foothold cannot reach domain controllers, backups or hypervisors.",
+      "steps": [
+        "Open Digital Twin / Blast Radius and pick a likely entry asset.",
+        "Simulate propagation and review reachable crown-jewel systems.",
+        "Close any path that reaches backups/DCs."
+      ],
+      "expected_result": "A propagation map proving (or disproving) that segmentation holds.",
+      "safety": "safe_simulation",
+      "module": "Blast Radius / Digital Twin",
+      "route": "/dashboard/blast-radius"
+    },
+    {
+      "method": "tabletop",
+      "title": "Run the ransomware IR playbook and a restore drill",
+      "objective": "Confirm immutable backups restore within the target recovery time.",
+      "steps": [
+        "Walk the ransomware IR playbook with decision owners.",
+        "Perform a test restore from immutable backup and measure the time.",
+        "Record evidence in Compliance."
+      ],
+      "expected_result": "A measured, documented recovery capability.",
+      "safety": "tabletop",
+      "module": "IR playbook: ransomware",
+      "route": "/dashboard/compliance"
+    }
+  ],
+  "exposure_signals": {
+    "cve_ids": [
+      "CVE-2023-34362"
+    ],
+    "techniques": [
+      "T1486",
+      "T1490",
+      "T1562.001",
+      "T1048",
+      "T1133"
+    ],
+    "cwes": [
+      "CWE-308",
+      "CWE-269",
+      "CWE-284"
+    ],
+    "keywords": [
+      "rdp exposed",
+      "remote desktop",
+      "without mfa",
+      "mfa not enforced",
+      "smb exposed",
+      "domain admin",
+      "edr disabled"
+    ]
+  }
+}

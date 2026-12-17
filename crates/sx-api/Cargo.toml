@@ -24,6 +24,7 @@ sx-soar = { workspace = true }
 sx-device-trust = { workspace = true }
 sx-plugins = { workspace = true }
 sx-runtime = { workspace = true }
+sx-threat-landscape = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

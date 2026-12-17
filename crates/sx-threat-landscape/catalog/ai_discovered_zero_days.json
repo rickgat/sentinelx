@@ -1,0 +1,242 @@
+{
+  "id": "ai_discovered_zero_days",
+  "title": "AI-discovered zero-days in code nobody audited",
+  "category": "vulnerability_research",
+  "severity": "critical",
+  "trend": "emerging",
+  "summary": "AI-assisted code review and fuzzing now find exploitable memory-safety and logic bugs in parsers, protocol stacks, firmware and internal applications that human researchers never prioritised. Defenders should assume the attacker knows of flaws that no scanner or CVE feed lists yet.",
+  "ai_acceleration": "Models read large codebases and binaries tirelessly, propose crash hypotheses, and drive fuzzers toward deep code paths. What used to need an elite researcher for weeks is now affordable at scale, so obscure and in-house code is no longer protected by obscurity.",
+  "attacker_objective": "Private exploits that bypass signature-based defenses and patch-based programmes entirely.",
+  "targets": [
+    "In-house web applications and APIs",
+    "Legacy protocol services (SMB, LDAP, custom TCP)",
+    "File parsers and media libraries",
+    "Embedded / OT firmware"
+  ],
+  "public_references": [
+    {
+      "year": 2024,
+      "name": "Google 'Big Sleep' finds SQLite bug",
+      "detail": "An AI agent found a previously unknown exploitable memory-safety bug in SQLite before release — the capability is real and available to attackers too."
+    },
+    {
+      "year": 2025,
+      "name": "LLM-found Linux ksmbd use-after-free (CVE-2025-37899)",
+      "detail": "A researcher used a general-purpose LLM to find a remotely reachable use-after-free in the kernel SMB server."
+    },
+    {
+      "year": 2025,
+      "name": "DARPA AI Cyber Challenge final",
+      "detail": "Autonomous systems found and patched real vulnerabilities in widely used open-source projects without human help."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Resource Development",
+      "techniques": [
+        "T1587.004",
+        "T1588.006"
+      ],
+      "attacker_action": "Collect target source, binaries or firmware (public repos, leaked builds, downloaded appliances) and run AI-guided audit and fuzzing campaigns.",
+      "ai_role": "Models rank risky functions, write harnesses and triage crashes into exploitable primitives.",
+      "detection_signals": [
+        "Repeated download of your firmware / client binaries",
+        "Unusual clone activity on public repositories"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Initial Access",
+      "techniques": [
+        "T1190",
+        "T1203"
+      ],
+      "attacker_action": "Deliver the private exploit to the exposed service or via a crafted document / file the parser opens.",
+      "detection_signals": [
+        "Crashes or restarts of parsing services",
+        "Malformed-input anomalies in WAF / API gateway logs"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Privilege Escalation",
+      "techniques": [
+        "T1068"
+      ],
+      "attacker_action": "Chain a second bug to escape the service account or sandbox.",
+      "detection_signals": [
+        "Service account spawning privileged processes",
+        "Kernel / runtime security alerts (Falco)"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Lateral Movement",
+      "techniques": [
+        "T1210",
+        "T1046"
+      ],
+      "attacker_action": "Reuse the same bug class against internal hosts running the same component.",
+      "detection_signals": [
+        "East-west traffic to the same service port from a newly compromised host"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "assume_unknown_bugs",
+      "title": "Design for unknown vulnerabilities: least exposure, least privilege",
+      "description": "Reduce reachable attack surface, run parsers in sandboxes with minimal privileges, and put authentication in front of every service so a pre-auth bug is not enough.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        2,
+        3
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Scans + Pentest (exposure validation)",
+        "route": "/dashboard/pentest",
+        "note": "SentinelX finds exposed and unauthenticated surface; architecture changes are yours."
+      }
+    },
+    {
+      "id": "own_ai_code_review",
+      "title": "Run AI-assisted SAST, SCA and fuzzing on your own code first",
+      "description": "Use the same class of tooling on your repositories and firmware in CI so defenders find the bug before attackers do. Prefer memory-safe languages for new parsers.",
+      "csf_function": "identify",
+      "priority": "p0",
+      "breaks_stages": [
+        1
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Scans (SCA / IaC / repo SBOM) + Vuln Import",
+        "route": "/dashboard/vuln-import",
+        "note": "SentinelX runs SCA/SBOM and ingests SAST/fuzzing results; it does not fuzz your binaries."
+      }
+    },
+    {
+      "id": "behavioural_detection",
+      "title": "Detect exploitation by behaviour, not signature",
+      "description": "Zero-days have no signature. Alert on what exploitation looks like: service crashes, child processes of daemons, new outbound connections, privilege changes.",
+      "csf_function": "detect",
+      "priority": "p0",
+      "breaks_stages": [
+        2,
+        3
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Runtime security (Falco) + SOC Alerts",
+        "route": "/dashboard/soc",
+        "api": "/v1/runtime/falco/alerts"
+      }
+    },
+    {
+      "id": "continuous_validation",
+      "title": "Continuously validate controls with BAS and red-team chains",
+      "description": "Run breach-and-attack simulation after every major change to prove containment holds even when the first control fails.",
+      "csf_function": "identify",
+      "priority": "p1",
+      "breaks_stages": [
+        3,
+        4
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "BAS Runs / Red Team",
+        "route": "/dashboard/bas"
+      }
+    },
+    {
+      "id": "segment_services",
+      "title": "Segment identical components so one bug is not a fleet compromise",
+      "description": "Limit east-west reachability of shared services; use the attack graph to find hosts reachable from any single compromised node.",
+      "csf_function": "protect",
+      "priority": "p1",
+      "breaks_stages": [
+        4
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Attack Graph",
+        "route": "/dashboard/graph"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "scan",
+      "title": "Run SCA and secret scanning across your own code and images",
+      "objective": "Find the exploitable and leaked-credential surface in code attackers will audit with AI.",
+      "steps": [
+        "Open Scans and add your repos (git+https/dir) and container images (oci://).",
+        "Run the SCA (grype) and secret (gitleaks) scanners.",
+        "Triage memory-safety-prone components and any unauthenticated services."
+      ],
+      "expected_result": "Findings for vulnerable components and committed secrets, ranked for fixing first.",
+      "safety": "safe_simulation",
+      "module": "Scans",
+      "route": "/dashboard/scans"
+    },
+    {
+      "method": "pentest",
+      "title": "Fuzz-style enumeration of an exposed service in a scoped engagement",
+      "objective": "Probe parsers and unauthenticated endpoints on staging for crash/behaviour anomalies.",
+      "steps": [
+        "Create a staging-scoped engagement with Rules of Engagement.",
+        "Run recon + enumeration against the target service.",
+        "Review anomalies (crashes, malformed-input handling) in the run findings."
+      ],
+      "expected_result": "Evidence of fragile unauthenticated surface to harden before an AI-assisted researcher finds it.",
+      "safety": "authorized_test",
+      "module": "Pentest",
+      "route": "/dashboard/pentest",
+      "api": "/v1/pentest/runs"
+    },
+    {
+      "method": "bas",
+      "title": "Simulate exploitation + privilege escalation to test behavioural detection",
+      "objective": "Confirm Falco/SOC catch the behaviour (service crash, child process, new egress) even with no signature.",
+      "steps": [
+        "Open BAS and run the exploitation / privilege-escalation techniques in safe mode.",
+        "Watch runtime (Falco) and SOC Alerts.",
+        "Confirm an alert fires on behaviour, not signature."
+      ],
+      "expected_result": "A behavioural detection alert, proving zero-day exploitation would be caught.",
+      "safety": "safe_simulation",
+      "module": "BAS Runs",
+      "route": "/dashboard/bas",
+      "api": "/v1/bas/run"
+    }
+  ],
+  "exposure_signals": {
+    "cve_ids": [
+      "CVE-2025-37899"
+    ],
+    "techniques": [
+      "T1203",
+      "T1068",
+      "T1210"
+    ],
+    "cwes": [
+      "CWE-787",
+      "CWE-416",
+      "CWE-125",
+      "CWE-119",
+      "CWE-190",
+      "CWE-20",
+      "CWE-306"
+    ],
+    "keywords": [
+      "unauthenticated",
+      "buffer overflow",
+      "use-after-free",
+      "memory corruption",
+      "fuzz",
+      "no authentication required"
+    ]
+  }
+}

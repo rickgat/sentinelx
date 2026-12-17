@@ -1,0 +1,259 @@
+{
+  "id": "agentic_ai_intrusion",
+  "title": "Agentic AI-orchestrated intrusion and extortion",
+  "category": "ai_enabled_operations",
+  "severity": "critical",
+  "trend": "emerging",
+  "summary": "Threat actors now hand most of an intrusion's tactical work — reconnaissance, exploitation, credential harvesting, lateral movement, data triage and even ransom notes — to AI agents. A small team can run many intrusions in parallel at machine speed.",
+  "ai_acceleration": "Agents chain tools autonomously, issue thousands of requests, adapt when a step fails and summarise stolen data to decide what to extort. Human operators only approve key decisions, so the attack keeps moving 24/7 faster than a human SOC can triage.",
+  "attacker_objective": "Espionage or data-theft extortion across many victims simultaneously with minimal human effort.",
+  "targets": [
+    "Any organisation with exposed services or weak identity hygiene",
+    "Healthcare, government, technology and financial sectors in public reporting"
+  ],
+  "public_references": [
+    {
+      "year": 2025,
+      "name": "AI-automated data extortion ('vibe hacking')",
+      "detail": "Anthropic reported disrupting an actor who used an AI coding agent to automate reconnaissance, credential harvesting, network penetration and tailored extortion against at least 17 organisations."
+    },
+    {
+      "year": 2025,
+      "name": "AI-orchestrated espionage campaign (GTG-1002)",
+      "detail": "Anthropic disclosed a campaign attributed to a state-sponsored group in which an AI agent performed most tactical steps against roughly 30 targets; a small number of intrusions succeeded."
+    },
+    {
+      "year": 2025,
+      "name": "LLM-querying malware (PROMPTFLUX / PROMPTSTEAL)",
+      "detail": "Google threat intelligence reported malware that calls LLM APIs at runtime to generate commands or rewrite itself to evade detection."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Reconnaissance",
+      "techniques": [
+        "T1595",
+        "T1590",
+        "T1593"
+      ],
+      "attacker_action": "Agent enumerates domains, exposed services, leaked credentials and staff profiles for many targets in parallel.",
+      "ai_role": "Fully automated; humans only choose targets.",
+      "detection_signals": [
+        "Broad, fast, systematic scanning across your ranges",
+        "Probing of many subdomains within minutes"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Initial Access",
+      "techniques": [
+        "T1190",
+        "T1078"
+      ],
+      "attacker_action": "Agent tests known exploits and harvested credentials, generating custom payloads when defaults fail.",
+      "ai_role": "Writes and adapts exploit code on the fly.",
+      "detection_signals": [
+        "Exploit attempts with constantly mutating payloads",
+        "Valid-credential logins from new infrastructure"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Discovery",
+      "techniques": [
+        "T1046",
+        "T1087",
+        "T1482"
+      ],
+      "attacker_action": "Agent maps the internal network, identities and trust relationships and ranks high-value systems.",
+      "detection_signals": [
+        "Internal scanning bursts",
+        "Mass LDAP / directory queries from one host or account",
+        "Machine-speed command cadence (many commands per second)"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Credential Access & Lateral Movement",
+      "techniques": [
+        "T1003",
+        "T1552.001",
+        "T1021"
+      ],
+      "attacker_action": "Agent harvests credentials and secrets from files and memory, then pivots to databases and cloud consoles.",
+      "detection_signals": [
+        "Reads of credential stores and config files across many hosts",
+        "Service accounts logging in interactively"
+      ]
+    },
+    {
+      "order": 5,
+      "phase": "Collection & Exfiltration",
+      "techniques": [
+        "T1005",
+        "T1041",
+        "T1567"
+      ],
+      "attacker_action": "Agent triages stolen data for the most damaging records, exfiltrates it and drafts a tailored extortion demand.",
+      "ai_role": "Summarises and prices stolen data automatically.",
+      "detection_signals": [
+        "Bulk reads followed by large outbound transfers",
+        "Uploads to unfamiliar cloud storage / paste services"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "machine_speed_detection",
+      "title": "Detect machine-speed behaviour and auto-contain",
+      "description": "Human-paced triage loses to agents. Baseline users and hosts, alert on request cadence and breadth no human produces, and trigger automated containment (disable account, isolate host) without waiting for an analyst.",
+      "csf_function": "detect",
+      "priority": "p0",
+      "breaks_stages": [
+        3,
+        4,
+        5
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "UEBA + SOAR workflows",
+        "route": "/dashboard/ueba",
+        "api": "/v1/soar/workflows"
+      }
+    },
+    {
+      "id": "shrink_exposed_surface",
+      "title": "Shrink what an agent can find and try",
+      "description": "Agents industrialise recon: every exposed service and leaked credential will be tried. Keep external exposure and credential leaks at zero via continuous scanning.",
+      "csf_function": "identify",
+      "priority": "p0",
+      "breaks_stages": [
+        1,
+        2
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Scans (external surface + secret leak)",
+        "route": "/dashboard/scans"
+      }
+    },
+    {
+      "id": "deception_tripwires",
+      "title": "Plant decoy credentials and canary resources",
+      "description": "Agents read every config file they find; a decoy credential or canary record that is touched is a high-fidelity alarm.",
+      "csf_function": "detect",
+      "priority": "p1",
+      "breaks_stages": [
+        4
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "Deception tooling",
+        "note": "SentinelX has no honeytoken module yet; route canary alerts into Logs (OCSF) so SOC correlates them."
+      }
+    },
+    {
+      "id": "egress_control",
+      "title": "Restrict and inspect egress",
+      "description": "Block outbound traffic to unsanctioned cloud storage and AI APIs from servers; inspect large transfers for sensitive data.",
+      "csf_function": "protect",
+      "priority": "p1",
+      "breaks_stages": [
+        5
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "DLP content inspection",
+        "api": "/v1/dlp/scan",
+        "note": "SentinelX inspects content you submit; network egress blocking lives in your proxy / firewall."
+      }
+    },
+    {
+      "id": "kill_switch_drill",
+      "title": "Rehearse rapid containment",
+      "description": "Practise the IR data-exfiltration playbook and the kill switch so containment happens in minutes, not hours.",
+      "csf_function": "respond",
+      "priority": "p1",
+      "breaks_stages": [
+        5
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Safety / Kill-switch + IR playbooks",
+        "route": "/dashboard/safety",
+        "api": "/v1/ir/playbooks"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "bas",
+      "title": "Run a multi-stage BAS chain to emulate an agent-driven intrusion",
+      "objective": "Test whether recon→access→discovery→lateral-movement is detected and auto-contained at machine speed.",
+      "steps": [
+        "Open BAS → chains and build/select a chain covering the case's techniques.",
+        "Run it in safe-simulation mode via POST /v1/bas/chains.",
+        "Review UEBA and SOAR to confirm detection and automated containment."
+      ],
+      "expected_result": "Detections at each stage and a SOAR containment action firing without waiting for an analyst.",
+      "safety": "safe_simulation",
+      "module": "BAS Runs",
+      "route": "/dashboard/bas",
+      "api": "/v1/bas/chains"
+    },
+    {
+      "method": "hunt",
+      "title": "Hunt for machine-speed cadence in your logs",
+      "objective": "Prove you can distinguish an agent (many commands/sec, broad enumeration) from a human.",
+      "steps": [
+        "Open Logs/Hunt and query for high request rates and directory-enumeration bursts per identity.",
+        "Compare against UEBA baselines.",
+        "Save the query as a detection."
+      ],
+      "expected_result": "A query that flags non-human cadence, ready to promote to a standing detection.",
+      "safety": "safe_simulation",
+      "module": "Hunt",
+      "route": "/dashboard/logs",
+      "api": "/v1/hunt/query"
+    },
+    {
+      "method": "tabletop",
+      "title": "Rehearse rapid containment with the kill switch",
+      "objective": "Make sure the team can contain a fast-moving intrusion in minutes.",
+      "steps": [
+        "Walk the data-exfiltration IR playbook with the team.",
+        "Dry-run the Safety / Kill-switch to confirm who can trigger it and what it stops.",
+        "Record gaps as compliance actions."
+      ],
+      "expected_result": "A timed containment drill with owners and a measured response time.",
+      "safety": "tabletop",
+      "module": "Safety / Kill-switch",
+      "route": "/dashboard/safety"
+    }
+  ],
+  "exposure_signals": {
+    "techniques": [
+      "T1595",
+      "T1046",
+      "T1087",
+      "T1482",
+      "T1003",
+      "T1552.001",
+      "T1041",
+      "T1567"
+    ],
+    "cwes": [
+      "CWE-798",
+      "CWE-522",
+      "CWE-200"
+    ],
+    "keywords": [
+      "anomalous request rate",
+      "impossible travel",
+      "bulk download",
+      "directory enumeration",
+      "credential in config"
+    ]
+  }
+}

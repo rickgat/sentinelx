@@ -1,0 +1,269 @@
+{
+  "id": "mfa_bypass_session_hijack",
+  "title": "MFA bypass: adversary-in-the-middle phishing and session hijacking",
+  "category": "identity",
+  "severity": "high",
+  "trend": "rising",
+  "summary": "Phishing-as-a-service kits proxy the real login page, capture the session cookie after the user completes MFA, and replay it. Push-fatigue bombing and stolen cookies from infostealers achieve the same result: MFA is satisfied, the attacker is in.",
+  "ai_acceleration": "AI-written lures raise click rates, kits auto-rotate domains and landing pages to dodge blocklists, and automated tooling uses captured sessions within seconds before tokens expire.",
+  "attacker_objective": "Authenticated session to email, SaaS and cloud consoles without ever knowing the second factor.",
+  "targets": [
+    "Microsoft 365 / Google Workspace",
+    "Okta / Entra ID SSO",
+    "Cloud consoles",
+    "VPN portals"
+  ],
+  "public_references": [
+    {
+      "year": 2022,
+      "name": "Large-scale AiTM campaign",
+      "detail": "Microsoft reported an adversary-in-the-middle phishing campaign that targeted over 10,000 organisations and stole session cookies to bypass MFA."
+    },
+    {
+      "year": 2022,
+      "name": "Uber MFA fatigue",
+      "detail": "An attacker spammed push approvals and messaged the contractor posing as IT until one was accepted."
+    },
+    {
+      "year": 2024,
+      "name": "Phishing-as-a-service kits (Tycoon 2FA, EvilProxy)",
+      "detail": "Commodity kits made AiTM MFA bypass available to low-skill criminals at scale."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Initial Contact",
+      "techniques": [
+        "T1566.002"
+      ],
+      "attacker_action": "Send a lure linking to a reverse-proxy login page that looks and behaves exactly like the real IdP.",
+      "ai_role": "Lures personalised per recipient; kit domains rotated automatically.",
+      "detection_signals": [
+        "Logins whose referrer / origin is an unknown domain",
+        "Newly registered domains in mail links"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Credential Access",
+      "techniques": [
+        "T1557",
+        "T1539",
+        "T1621"
+      ],
+      "attacker_action": "Proxy captures password and the post-MFA session cookie, or bombs the user with push prompts until one is approved.",
+      "detection_signals": [
+        "Burst of denied MFA prompts then one approval",
+        "Sign-in from hosting-provider ASN right after a user sign-in"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Defense Evasion",
+      "techniques": [
+        "T1550.004"
+      ],
+      "attacker_action": "Replay the stolen session cookie from attacker infrastructure, skipping MFA entirely.",
+      "detection_signals": [
+        "Same session used from two IPs / devices",
+        "Token use from a device that never authenticated"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Persistence",
+      "techniques": [
+        "T1098.005",
+        "T1114.003"
+      ],
+      "attacker_action": "Register an attacker MFA device and create mailbox rules to hide replies.",
+      "detection_signals": [
+        "New authenticator registered from new location",
+        "Inbox rules moving or deleting messages"
+      ]
+    },
+    {
+      "order": 5,
+      "phase": "Collection",
+      "techniques": [
+        "T1114",
+        "T1530"
+      ],
+      "attacker_action": "Read mail, download files and launch internal phishing or BEC from the trusted mailbox.",
+      "detection_signals": [
+        "Mass mailbox / file access",
+        "Internal phishing sent from a compromised account"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "fido2_everywhere",
+      "title": "Move to phishing-resistant MFA (FIDO2 / passkeys, certificate-based)",
+      "description": "Origin-bound credentials do not work through an AiTM proxy. Retire push, SMS and OTP for privileged and then all users.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        2
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "MFA (WebAuthn passkeys)",
+        "route": "/dashboard/mfa",
+        "note": "Native for SentinelX console accounts; roll out org-wide in your IdP."
+      }
+    },
+    {
+      "id": "lure_filtering",
+      "title": "Block newly registered and look-alike domains in mail and web traffic",
+      "description": "AiTM kits live on fresh, rotating domains. Rewrite and detonate links, block domains younger than a few days, and watch certificate transparency for look-alikes of your login pages.",
+      "csf_function": "protect",
+      "priority": "p1",
+      "breaks_stages": [
+        1
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Scans (CT monitor)",
+        "route": "/dashboard/scans",
+        "note": "CT look-alike monitoring is native; link rewriting lives in your mail / web gateway."
+      }
+    },
+    {
+      "id": "number_matching",
+      "title": "Number matching and push rate limits",
+      "description": "Where push MFA remains, require number matching and lock after repeated denials.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        2
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "Identity provider"
+      }
+    },
+    {
+      "id": "risk_based_session",
+      "title": "Bind sessions to device and re-evaluate risk continuously",
+      "description": "Use device-bound tokens, short lifetimes and risk-based re-authentication on new IP, ASN or impossible travel.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        3
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Adaptive Auth (RBA) + Device Trust",
+        "route": "/dashboard/rba",
+        "note": "Native for SentinelX sessions; mirror the policy in your IdP conditional access."
+      }
+    },
+    {
+      "id": "detect_token_replay",
+      "title": "Detect session replay and impossible travel",
+      "description": "Alert when one session or refresh token appears from two devices, IPs or geographies.",
+      "csf_function": "detect",
+      "priority": "p1",
+      "breaks_stages": [
+        3,
+        4
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "UEBA",
+        "route": "/dashboard/ueba"
+      }
+    },
+    {
+      "id": "revoke_on_compromise",
+      "title": "Revoke sessions and reset authenticators on suspicion",
+      "description": "Password resets alone leave stolen cookies valid. Revoke refresh tokens and remove unknown authenticators.",
+      "csf_function": "respond",
+      "priority": "p1",
+      "breaks_stages": [
+        4,
+        5
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "IR playbook: credential compromise",
+        "api": "/v1/ir/playbooks"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "tabletop",
+      "title": "Phishing / AiTM simulation against consenting test users",
+      "objective": "Measure click-through and whether phishing-resistant MFA stops session theft.",
+      "steps": [
+        "Stand up an authorised AiTM-style test (lab proxy, consenting accounts only).",
+        "Attempt to capture and replay a session cookie.",
+        "Confirm FIDO2/passkey accounts cannot be replayed."
+      ],
+      "expected_result": "Proof that passkey accounts resist replay while OTP/push accounts do not.",
+      "safety": "authorized_test",
+      "module": "MFA",
+      "route": "/dashboard/mfa"
+    },
+    {
+      "method": "hunt",
+      "title": "Detect session-token replay and impossible travel",
+      "objective": "Prove you can spot one session/token used from two IPs or geographies.",
+      "steps": [
+        "Open Logs/Hunt and query for the same session/refresh token from two ASNs/geos.",
+        "Cross-check UEBA impossible-travel anomalies.",
+        "Save as a standing detection."
+      ],
+      "expected_result": "A detection that fires on token replay.",
+      "safety": "safe_simulation",
+      "module": "UEBA",
+      "route": "/dashboard/ueba",
+      "api": "/v1/hunt/query"
+    },
+    {
+      "method": "bas",
+      "title": "Simulate MFA-fatigue / AiTM technique in safe mode",
+      "objective": "Confirm number-matching and rate limits block push-bombing.",
+      "steps": [
+        "Open BAS and run the relevant credential-access technique in safe-simulation mode.",
+        "Observe whether push rate limits trigger.",
+        "Review SOC Alerts."
+      ],
+      "expected_result": "Evidence that push-fatigue is throttled and alerted.",
+      "safety": "safe_simulation",
+      "module": "BAS Runs",
+      "route": "/dashboard/bas",
+      "api": "/v1/bas/run"
+    }
+  ],
+  "exposure_signals": {
+    "techniques": [
+      "T1557",
+      "T1539",
+      "T1550.004",
+      "T1621",
+      "T1111"
+    ],
+    "cwes": [
+      "CWE-308",
+      "CWE-613",
+      "CWE-384",
+      "CWE-1004",
+      "CWE-614",
+      "CWE-307"
+    ],
+    "keywords": [
+      "mfa not enforced",
+      "mfa disabled",
+      "without mfa",
+      "session fixation",
+      "httponly",
+      "secure flag",
+      "session timeout",
+      "cookie without"
+    ]
+  }
+}

@@ -542,6 +542,24 @@ pub fn build_router_with_cors(state: AppState, cors_cfg: &CorsConfig) -> Router 
             "/v1/cloud/drift/findings",
             get(controller::cloud_drift::list_findings),
         )
+        // Threat landscape — curated AI-accelerated attack cases and the
+        // caller tenant's exposure to them (scored from its findings).
+        .route(
+            "/v1/threat-landscape/cases",
+            get(controller::threat_landscape::list_cases),
+        )
+        .route(
+            "/v1/threat-landscape/cases/:id",
+            get(controller::threat_landscape::get_case),
+        )
+        .route(
+            "/v1/threat-landscape/cases/:id/report",
+            get(controller::threat_landscape::case_report),
+        )
+        .route(
+            "/v1/threat-landscape/exposure",
+            get(controller::threat_landscape::exposure),
+        )
         // P3-004 — in-app IR playbooks (NIST SP 800-61 Rev 2).
         .route(
             "/v1/ir/playbooks",
@@ -3907,6 +3925,198 @@ mod tests {
             .unwrap();
         let res = router.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Findings repo seeded for the threat-landscape exposure tests: one
+    /// open critical KEV-listed PAN-OS finding, one closed finding that
+    /// must be ignored.
+    struct ThreatSeededFindings;
+    #[async_trait]
+    impl FindingRepositoryPort for ThreatSeededFindings {
+        async fn list(
+            &self,
+            t: &str,
+            o: u64,
+            _l: u32,
+        ) -> Result<Vec<FindingView>, EngagementPortError> {
+            if o > 0 {
+                return Ok(vec![]);
+            }
+            let mk = |id: &str, status: &str| FindingView {
+                id: id.into(),
+                tenant_id: t.into(),
+                asset_id: "a".into(),
+                severity: "critical".into(),
+                status: status.into(),
+                title: "PAN-OS GlobalProtect command injection".into(),
+                description: String::new(),
+                cvss: Some(10.0),
+                cve_id: Some("CVE-2024-3400".into()),
+                first_seen: String::new(),
+                last_seen: String::new(),
+                metadata: Some(serde_json::json!({"kev": true, "mitre_attack": ["T1190"]})),
+            };
+            Ok(vec![mk("f-open", "open"), mk("f-closed", "closed")])
+        }
+        async fn get(&self, _t: &str, _i: &str) -> Result<FindingView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn update_status(
+            &self,
+            _t: &str,
+            _i: &str,
+            _s: &str,
+            _c: Option<&str>,
+        ) -> Result<FindingView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn insert(&self, view: FindingView) -> Result<FindingView, EngagementPortError> {
+            Ok(view)
+        }
+    }
+
+    async fn get_json(router: Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .uri(uri)
+            .header("authorization", "Bearer x")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        let status = res.status();
+        let body = to_bytes(res.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let v = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, v)
+    }
+
+    #[tokio::test]
+    async fn threat_landscape_cases_returns_catalog() {
+        let router = build_router(make_state_with_perms(&["finding:read"]));
+        let (status, v) = get_json(router, "/v1/threat-landscape/cases").await;
+        assert_eq!(status, StatusCode::OK);
+        let cases = v["data"]["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        let first = &cases[0];
+        assert!(first["attack_chain"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
+        assert!(first["defenses"][0]["sentinelx"]["coverage"].is_string());
+        assert!(v["data"]["coverage_note"].is_string());
+    }
+
+    #[tokio::test]
+    async fn threat_landscape_case_by_id_and_404() {
+        let router = build_router(make_state_with_perms(&["finding:read"]));
+        let (status, v) = get_json(
+            router.clone(),
+            "/v1/threat-landscape/cases/agentic_ai_intrusion",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["data"]["id"], "agentic_ai_intrusion");
+        let (status, _) = get_json(router, "/v1/threat-landscape/cases/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn threat_landscape_requires_finding_read() {
+        for uri in [
+            "/v1/threat-landscape/cases",
+            "/v1/threat-landscape/cases/agentic_ai_intrusion",
+            "/v1/threat-landscape/exposure",
+        ] {
+            let router = build_router(make_state_with_perms(&["remediation:read"]));
+            let (status, _) = get_json(router, uri).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn threat_landscape_requires_bearer() {
+        let router = build_router(make_state_with_perms(&["finding:read"]));
+        let req = Request::builder()
+            .uri("/v1/threat-landscape/exposure")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn threat_landscape_exposure_scores_tenant_findings() {
+        let mut state = make_state_with_perms(&["finding:read"]);
+        state.findings = Arc::new(ThreatSeededFindings);
+        let (status, v) = get_json(build_router(state), "/v1/threat-landscape/exposure").await;
+        assert_eq!(status, StatusCode::OK);
+        let d = &v["data"];
+        assert_eq!(d["findings_scanned"], 2);
+        assert_eq!(d["findings_considered"], 1, "closed finding ignored");
+        assert_eq!(d["truncated"], false);
+        let top = &d["cases"][0];
+        assert_eq!(top["case_id"], "ai_accelerated_edge_exploitation");
+        assert_eq!(top["level"], "critical");
+        assert_eq!(top["matches"][0]["finding_id"], "f-open");
+        assert_eq!(top["matches"][0]["evidence"][0]["kind"], "cve");
+        assert!(d["summary"]["critical"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn threat_landscape_case_report_generates_directives_and_exposure() {
+        let mut state = make_state_with_perms(&["finding:read"]);
+        state.findings = Arc::new(ThreatSeededFindings);
+        let (status, v) = get_json(
+            build_router(state),
+            "/v1/threat-landscape/cases/ai_accelerated_edge_exploitation/report",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let d = &v["data"];
+        assert_eq!(d["case_id"], "ai_accelerated_edge_exploitation");
+        assert_eq!(d["exposure"]["level"], "critical");
+        assert_eq!(d["exposure"]["kev_matches"], 1);
+        // KEV evidence drives an emergency bottom line + 24h P0 SLA.
+        assert!(d["bottom_line"].as_str().unwrap().starts_with("EMERGENCY"));
+        let directives = d["directives"].as_array().unwrap();
+        assert!(!directives.is_empty());
+        assert_eq!(directives[0]["priority"], "p0");
+        assert_eq!(directives[0]["order"], 1);
+        assert!(directives[0]["owner"].is_string());
+        assert!(directives.iter().any(|x| x["suggested_sla"]
+            .as_str()
+            .unwrap_or("")
+            .contains("24 hours")));
+        // Reproduction steps are present and safety-classified.
+        let repro = d["reproduction"].as_array().unwrap();
+        assert!(!repro.is_empty());
+        assert!(repro.iter().all(|r| r["safety"].is_string()));
+    }
+
+    #[tokio::test]
+    async fn threat_landscape_case_report_404_and_requires_finding_read() {
+        let (status, _) = get_json(
+            build_router(make_state_with_perms(&["finding:read"])),
+            "/v1/threat-landscape/cases/nope/report",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = get_json(
+            build_router(make_state_with_perms(&["remediation:read"])),
+            "/v1/threat-landscape/cases/agentic_ai_intrusion/report",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn threat_landscape_exposure_empty_tenant_is_not_observed() {
+        let router = build_router(make_state_with_perms(&["finding:read"]));
+        let (status, v) = get_json(router, "/v1/threat-landscape/exposure").await;
+        assert_eq!(status, StatusCode::OK);
+        let d = &v["data"];
+        assert_eq!(d["findings_considered"], 0);
+        assert_eq!(
+            d["summary"]["not_observed"].as_u64().unwrap(),
+            d["cases"].as_array().unwrap().len() as u64
+        );
     }
 
     #[tokio::test]

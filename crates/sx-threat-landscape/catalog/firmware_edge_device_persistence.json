@@ -1,0 +1,248 @@
+{
+  "id": "firmware_edge_device_persistence",
+  "title": "Hardware, firmware and network-device persistence",
+  "category": "hardware_firmware",
+  "severity": "high",
+  "trend": "rising",
+  "summary": "State actors implant routers, firewalls, telecom gear and server firmware where endpoint security cannot see, and use end-of-life SOHO devices as anonymising botnets. Firmware and bootkit implants survive reinstallation and disk replacement.",
+  "ai_acceleration": "AI-assisted reverse engineering of firmware images speeds up finding bugs in devices that vendors no longer maintain, and helps attackers blend 'living-off-the-land' commands into normal admin activity.",
+  "attacker_objective": "Long-term, hard-to-detect access for espionage or pre-positioning for disruption.",
+  "targets": [
+    "Firewalls and routers",
+    "Telecom and ISP infrastructure",
+    "Server BMC / IPMI and UEFI",
+    "End-of-life SOHO and IoT devices"
+  ],
+  "public_references": [
+    {
+      "year": 2023,
+      "name": "BlackLotus UEFI bootkit",
+      "detail": "A commercially sold bootkit bypassed Secure Boot via CVE-2022-21894 on fully patched Windows systems until revocation updates were applied."
+    },
+    {
+      "year": 2024,
+      "name": "Volt Typhoon",
+      "detail": "State actors used end-of-life SOHO routers as a botnet and living-off-the-land techniques to pre-position in critical infrastructure; the FBI disrupted the botnet."
+    },
+    {
+      "year": 2024,
+      "name": "Salt Typhoon telecom intrusions",
+      "detail": "State actors compromised telecom carriers' network infrastructure, including systems used for lawful intercept."
+    },
+    {
+      "year": 2025,
+      "name": "Cisco ASA firmware persistence (CVE-2025-20333 / CVE-2025-20362)",
+      "detail": "Exploited firewall flaws were used to modify device ROM for persistence; CISA issued an emergency directive."
+    }
+  ],
+  "attack_chain": [
+    {
+      "order": 1,
+      "phase": "Initial Access",
+      "techniques": [
+        "T1190",
+        "T1584"
+      ],
+      "attacker_action": "Exploit network devices or compromise end-of-life routers that will never be patched.",
+      "detection_signals": [
+        "Unexpected admin sessions on network devices",
+        "Config changes outside change windows"
+      ]
+    },
+    {
+      "order": 2,
+      "phase": "Persistence",
+      "techniques": [
+        "T1542.001",
+        "T1542.003",
+        "T1601"
+      ],
+      "attacker_action": "Implant firmware / ROM, a UEFI bootkit or a modified system image that survives reboot and reinstall.",
+      "detection_signals": [
+        "Firmware hash mismatch vs vendor golden image",
+        "Secure Boot disabled or DBX out of date"
+      ]
+    },
+    {
+      "order": 3,
+      "phase": "Defense Evasion",
+      "techniques": [
+        "T1218",
+        "T1070"
+      ],
+      "attacker_action": "Live off the land with built-in admin tools and clear device logs.",
+      "detection_signals": [
+        "Admin tools run by unusual accounts or at unusual times",
+        "Gaps in device logs"
+      ]
+    },
+    {
+      "order": 4,
+      "phase": "Command and Control",
+      "techniques": [
+        "T1090"
+      ],
+      "attacker_action": "Route traffic through compromised routers to hide origin and blend with residential IPs.",
+      "detection_signals": [
+        "Traffic from your devices to known proxy / botnet infrastructure"
+      ]
+    }
+  ],
+  "defenses": [
+    {
+      "id": "replace_eol",
+      "title": "Replace end-of-life network and IoT devices",
+      "description": "Devices without security updates are permanent vulnerabilities; budget replacement and remove them from the internet edge first.",
+      "csf_function": "govern",
+      "priority": "p0",
+      "breaks_stages": [
+        1
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Scans (HTTP fingerprint / TLS / port probe)",
+        "route": "/dashboard/scans",
+        "note": "Identifies exposed devices and versions; replacement is a procurement decision."
+      }
+    },
+    {
+      "id": "firmware_integrity",
+      "title": "Verify firmware integrity and keep Secure Boot revocations current",
+      "description": "Compare device firmware against vendor golden hashes, enable Secure Boot with current DBX, and update BMC firmware.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        2
+      ],
+      "sentinelx": {
+        "coverage": "external",
+        "module": "Vendor integrity tooling / platform management"
+      }
+    },
+    {
+      "id": "isolate_management",
+      "title": "Isolate BMC / IPMI and device management networks",
+      "description": "Management planes must never be reachable from user networks or the internet.",
+      "csf_function": "protect",
+      "priority": "p0",
+      "breaks_stages": [
+        1,
+        2
+      ],
+      "sentinelx": {
+        "coverage": "native",
+        "module": "Attack Graph / Blast Radius",
+        "route": "/dashboard/graph"
+      }
+    },
+    {
+      "id": "device_log_forwarding",
+      "title": "Forward network-device logs and baseline admin behaviour",
+      "description": "Off-box logging plus detection of unusual admin commands and config changes.",
+      "csf_function": "detect",
+      "priority": "p1",
+      "breaks_stages": [
+        3,
+        4
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Logs (OCSF) + Hunt",
+        "route": "/dashboard/logs",
+        "api": "/v1/hunt/query"
+      }
+    },
+    {
+      "id": "egress_proxy_intel",
+      "title": "Block traffic to known proxy / botnet infrastructure",
+      "description": "Use threat-intel indicators to block and alert on device traffic to anonymising networks.",
+      "csf_function": "detect",
+      "priority": "p2",
+      "breaks_stages": [
+        4
+      ],
+      "sentinelx": {
+        "coverage": "partial",
+        "module": "Intel (STIX / TAXII, IOC check)",
+        "api": "/v1/intel/check"
+      }
+    }
+  ],
+  "reproduction": [
+    {
+      "method": "scan",
+      "title": "Fingerprint network/edge devices and flag end-of-life ones",
+      "objective": "Find exposed and unsupported devices that cannot be patched.",
+      "steps": [
+        "Open Scans and target your network device management surfaces.",
+        "Run HTTP-fingerprint / TLS / port-probe scanners.",
+        "Flag end-of-life, Telnet/SNMP-exposed and default-credential devices."
+      ],
+      "expected_result": "Findings listing exposed and EOL devices to isolate or replace.",
+      "safety": "safe_simulation",
+      "module": "Scans",
+      "route": "/dashboard/scans"
+    },
+    {
+      "method": "graph",
+      "title": "Verify management planes are isolated via the attack graph",
+      "objective": "Prove BMC/IPMI and device management are unreachable from user/internet networks.",
+      "steps": [
+        "Open the Attack Graph and pick a user-network asset.",
+        "Check reachability to device management interfaces.",
+        "Remove any exposed path."
+      ],
+      "expected_result": "A reachability result confirming (or breaking) management-plane isolation.",
+      "safety": "safe_simulation",
+      "module": "Attack Graph",
+      "route": "/dashboard/graph"
+    },
+    {
+      "method": "hunt",
+      "title": "Hunt for device traffic to proxy/botnet infrastructure",
+      "objective": "Detect compromised routers routing traffic through anonymising networks.",
+      "steps": [
+        "Open Intel/Hunt and correlate device egress against IOC feeds (POST /v1/intel/check).",
+        "Flag connections to known proxy/botnet infrastructure.",
+        "Save as a standing detection."
+      ],
+      "expected_result": "A detection for device C2/proxy traffic.",
+      "safety": "safe_simulation",
+      "module": "Intel (IOC check)",
+      "route": "/dashboard/logs",
+      "api": "/v1/intel/check"
+    }
+  ],
+  "exposure_signals": {
+    "cve_ids": [
+      "CVE-2022-21894",
+      "CVE-2025-20333",
+      "CVE-2025-20362",
+      "CVE-2024-20353",
+      "CVE-2024-20359"
+    ],
+    "techniques": [
+      "T1542",
+      "T1601",
+      "T1584",
+      "T1090"
+    ],
+    "cwes": [
+      "CWE-1277",
+      "CWE-1329",
+      "CWE-1392",
+      "CWE-1188"
+    ],
+    "keywords": [
+      "firmware",
+      "end-of-life",
+      "end of life",
+      "ipmi",
+      "bmc",
+      "secure boot",
+      "default credential",
+      "telnet",
+      "snmp community"
+    ]
+  }
+}

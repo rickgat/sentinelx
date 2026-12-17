@@ -1,0 +1,17 @@
+[package]
+name = "sx-threat-landscape"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "SentinelX threat landscape: curated catalog of AI-accelerated attack cases (attacker process mapped to MITRE ATT&CK / ATLAS, defenses mapped to SentinelX modules) plus a per-tenant exposure assessment over findings."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

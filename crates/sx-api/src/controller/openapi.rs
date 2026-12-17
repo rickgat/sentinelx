@@ -1394,6 +1394,7 @@ fn build_tags() -> Value {
         { "name": "Detection", "description": "UEBA, device trust, runtime/falco webhook, hunt query, ML predictive triage." },
         { "name": "Identity", "description": "Auth login/MFA/WebAuthn, SAML, SCIM, IAM users & roles, adaptive auth (RBA)." },
         { "name": "Governance", "description": "Compliance frameworks & evidence, audit search/replay/anchors, GRC push, IR playbooks, DLP." },
+        { "name": "Threat Intelligence", "description": "Threat landscape: curated AI-accelerated attack cases (attacker process on MITRE ATT&CK / ATLAS, defenses on NIST CSF 2.0 + SentinelX modules) and per-tenant exposure scoring." },
         { "name": "AI Audit", "description": "AI-SEC-001 — AI asset inventory / AI-BOM, prompt-injection probing, model-file supply-chain scan, OWASP-LLM/ATLAS mapping, AI governance controls." },
         { "name": "Developer", "description": "OpenAPI, plugins, chaos/risk/RBA configs, push devices, bug-bounty integrations, collab tokens, autonomy, threat-network." }
     ])
@@ -3609,6 +3610,64 @@ fn governance_routes() -> Vec<PathEntry> {
         ),
         PathEntry::new(
             "GET",
+            "/v1/threat-landscape/cases",
+            op_get_one_protected(
+                "Threat Intelligence",
+                "listThreatLandscapeCases",
+                "List current attack cases (threat landscape).",
+                "Returns the curated, versioned catalog of current attack cases — with emphasis \
+             on AI-accelerated campaigns — each with public reference incidents, the attacker's \
+             process mapped to MITRE ATT&CK / ATLAS, detection signals, and prioritised defenses \
+             mapped to NIST CSF 2.0 and to the SentinelX module that implements them. Requires \
+             bearer token (`finding:read`).",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/threat-landscape/cases/{id}",
+            op_get_one_with_params(
+                "Threat Intelligence",
+                "getThreatLandscapeCase",
+                "Get one attack case.",
+                "Returns one catalog case by id; 404 when unknown. Requires bearer token \
+             (`finding:read`).",
+                "GenericData",
+                &[path_string("id")],
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/threat-landscape/cases/{id}/report",
+            op_get_one_with_params(
+                "Threat Intelligence",
+                "getThreatLandscapeCaseReport",
+                "Generate a CISO recap report for one case.",
+                "Builds a decision-ready brief for one case and this tenant: an executive summary, \
+             the tenant's exposure (score + matched findings), safe in-platform reproduction \
+             steps, and prioritised directives (action, owning team, suggested SLA). Intended for \
+             a CISO to hand to the security team. Requires bearer token (`finding:read`).",
+                "GenericData",
+                &[path_string("id")],
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/threat-landscape/exposure",
+            op_get_one_protected(
+                "Threat Intelligence",
+                "getThreatLandscapeExposure",
+                "Score the tenant's exposure to every attack case.",
+                "Correlates the caller tenant's active findings (CVE, ATT&CK technique, CWE, \
+             keyword evidence, CISA KEV flag) with each case and returns a 0-100 score, level \
+             and the matching findings, highest exposure first. `not_observed` means no evidence \
+             is held, not that the tenant is safe. Scans at most 10,000 findings (`truncated` \
+             flags larger tenants). Requires bearer token (`finding:read`).",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
             "/v1/ir/playbooks",
             op_list_protected(
                 "Governance",
@@ -4682,6 +4741,8 @@ mod tests {
             "/v1/device-trust/policy",
             "/v1/dlp/scan",
             "/v1/ir/playbooks",
+            "/v1/threat-landscape/cases",
+            "/v1/threat-landscape/exposure",
             "/v1/grc/configs",
             "/v1/plugins",
             "/v1/chaos/config",
@@ -4742,6 +4803,7 @@ mod tests {
             "Detection",
             "Identity",
             "Governance",
+            "Threat Intelligence",
             "AI Audit",
             "Developer",
         ]

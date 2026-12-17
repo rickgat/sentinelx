@@ -41,6 +41,14 @@ export async function login(
 ): Promise<void> {
   await page.goto("/login");
 
+  // The credentials form is collapsed behind "Advanced sign-in" so SSO stays
+  // the primary CTA; expand it when collapsed.
+  const advanced = page.getByRole("button", { name: /Advanced sign-in/i });
+  await expect(advanced).toBeVisible({ timeout: 5_000 });
+  if ((await advanced.getAttribute("aria-expanded")) !== "true") {
+    await advanced.click();
+  }
+
   // The login form is rendered inside a `<Suspense>` boundary, so the email
   // input is the most reliable readiness signal.
   await expect(page.getByLabel("Email")).toBeVisible({ timeout: 5_000 });
@@ -49,7 +57,7 @@ export async function login(
   await page.getByLabel("Password").fill(credentials.password);
 
   await page
-    .getByRole("button", { name: "Sign in with email + password" })
+    .getByRole("button", { name: /^Sign in with email/ })
     .click();
 
   await page.waitForURL(/\/dashboard(\/|$|\?)/, { timeout: 10_000 });

@@ -6202,6 +6202,7 @@ dependencies = [
  "sx-scim",
  "sx-secrets",
  "sx-soar",
+ "sx-threat-landscape",
  "tempfile",
  "thiserror 1.0.69",
  "time",
@@ -7081,6 +7082,15 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "sx-threat-landscape"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

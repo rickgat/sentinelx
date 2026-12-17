@@ -41,11 +41,6 @@ interface TabsProps {
   children: React.ReactNode;
 }
 
-let idCounter = 0;
-function nextId(): string {
-  idCounter += 1;
-  return `tabs-${idCounter}`;
-}
 
 export function Tabs({
   value: controlledValue,
@@ -58,7 +53,10 @@ export function Tabs({
   const [internalValue, setInternalValue] = React.useState(defaultValue ?? "");
   const isControlled = controlledValue !== undefined;
   const value = isControlled ? controlledValue : internalValue;
-  const baseId = React.useMemo(() => nextId(), []);
+  // `useId` is identical on the server render and the client hydration
+  // pass; a module-level counter is not (it keeps counting across SSR
+  // requests), which produced hydration mismatches on tab/panel ids.
+  const baseId = `tabs-${React.useId().replace(/:/g, "")}`;
   const order = React.useRef<string[]>([]);
 
   const setValue = React.useCallback(
