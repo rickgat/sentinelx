@@ -144,6 +144,7 @@ mod tests {
             kill_switch_channel: "sx:kill".into(),
             killswitch_watchdog_interval: std::time::Duration::from_secs(5),
             global_denylist: Vec::<DenylistEntry>::new(),
+            domain_verification: sx_config::schema::engagement::DomainVerificationConfig::default(),
         }
     }
 

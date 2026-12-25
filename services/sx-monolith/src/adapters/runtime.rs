@@ -33,12 +33,15 @@ use sx_audit::prelude::{Actor, ActorKind, AuditAction, NewAuditEvent, RecordAudi
 use sx_config::schema::bootstrap::BootstrapConfig;
 use sx_core::value_object::ids::TenantId as CoreTenantId;
 use sx_runtime::{
-    FalcoIngestService, IngestionAuditEvent, IngestionAuditSink, MemOverrideStore, OverrideAction,
+    FalcoIngestService, IngestionAuditEvent, IngestionAuditSink, OverrideAction,
     OverrideAuditEvent, OverrideAuditSink, OverrideStore, RecordingOverrideAuditSink, RuntimeError,
     TenantKeyStore,
 };
-use sx_secrets::{InMemoryProvider, SecretsProvider};
+use sx_secrets::SecretsProvider;
 use time::format_description::well_known::Rfc3339;
+
+use super::doc_store::DocStore;
+use super::durable::DocOverrideStore;
 
 /// Bundle returned by [`build`].
 #[derive(Clone)]
@@ -62,24 +65,22 @@ impl std::fmt::Debug for RuntimeBundle {
     }
 }
 
-/// Build the runtime bundle. Wires the in-memory tenant-key secrets
-/// provider (no external `SecretsProvider` is configured for runtime keys
-/// in this deployment) and, per PRG-04, a durable ingestion audit sink that
-/// forwards each batch into the hash-chained `sx-audit` trail.
-/// HIGH-006 — the override store is an [`sx_runtime::MemOverrideStore`]
-/// shared between the ingest service and the new admin port; the
-/// override audit sink is a [`RecordingOverrideAuditSink`] which also
-/// emits a `tracing::info!` line per row so operators have observability
-/// before the Postgres-backed implementation lands.
-pub(crate) fn build(audit_recorder: Arc<RecordAuditEventUseCase>) -> RuntimeBundle {
-    let provider: Arc<dyn SecretsProvider> = Arc::new(InMemoryProvider::new());
-    let key_store = TenantKeyStore::new(provider);
+/// Build the runtime bundle: per-tenant webhook keys from the sealed secrets
+/// store, rule overrides from the tenant document store, and an ingestion
+/// audit sink that forwards each batch into the hash-chained `sx-audit`
+/// trail (PRG-04).
+pub(crate) fn build(
+    audit_recorder: Arc<RecordAuditEventUseCase>,
+    docs: Arc<dyn DocStore>,
+    secrets: Arc<dyn SecretsProvider>,
+) -> RuntimeBundle {
+    let key_store = TenantKeyStore::new(secrets);
     // PRG-04: forward each ingest-batch audit event into the durable
     // hash-chained sx-audit trail instead of dropping it on a null sink.
     let audit: Arc<dyn IngestionAuditSink> = Arc::new(IngestionAuditChainSink {
         recorder: audit_recorder,
     });
-    let override_store_arc: Arc<dyn OverrideStore> = Arc::new(MemOverrideStore::new());
+    let override_store_arc: Arc<dyn OverrideStore> = Arc::new(DocOverrideStore::new(docs));
     let override_audit_arc: Arc<dyn OverrideAuditSink> =
         Arc::new(RecordingOverrideAuditSink::new());
     let service = Arc::new(FalcoIngestService::with_overrides(
@@ -337,7 +338,17 @@ pub(crate) async fn seed_dev_tenant_key(bundle: &RuntimeBundle, bootstrap: &Boot
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::adapters::doc_store::MemoryDocStore;
     use sx_runtime::auth::sign_body_for_tests;
+    use sx_secrets::InMemoryProvider;
+
+    fn test_bundle() -> RuntimeBundle {
+        build(
+            test_recorder(),
+            Arc::new(MemoryDocStore::default()),
+            Arc::new(InMemoryProvider::new()),
+        )
+    }
 
     /// An audit recorder over a fresh in-memory audit chain, for `build`.
     fn test_recorder() -> Arc<RecordAuditEventUseCase> {
@@ -349,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn bundle_round_trips_an_ingest_call() {
-        let bundle = build(test_recorder());
+        let bundle = test_bundle();
         let tenant = "01010101-0101-0101-0101-010101010101";
         let key = "k";
         bundle
@@ -374,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn admin_upsert_then_list_returns_the_row() {
-        let bundle = build(test_recorder());
+        let bundle = test_bundle();
         let tenant = "t1";
         let actor = "00000000-0000-0000-0000-000000000001";
         let put = PutFalcoOverrideRequest {
@@ -398,7 +409,7 @@ mod tests {
 
     #[tokio::test]
     async fn admin_unknown_action_returns_invalid() {
-        let bundle = build(test_recorder());
+        let bundle = test_bundle();
         let err = bundle
             .overrides_port
             .upsert(
@@ -418,7 +429,7 @@ mod tests {
 
     #[tokio::test]
     async fn admin_delete_is_idempotent_and_records_audit() {
-        let bundle = build(test_recorder());
+        let bundle = test_bundle();
         let tenant = "t1";
         let actor = "u";
         bundle
@@ -465,7 +476,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingest_consults_overrides_set_via_admin_port() {
-        let bundle = build(test_recorder());
+        let bundle = test_bundle();
         let tenant = "01010101-0101-0101-0101-010101010101";
         let key = "k";
         bundle

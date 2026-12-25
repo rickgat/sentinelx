@@ -26,6 +26,8 @@
 //! `x1:` + base64(`nonce (24 bytes) || ciphertext||tag`). The `x1:` scheme
 //! tag lets a future cipher revision coexist; `open` rejects anything else.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -128,6 +130,24 @@ impl SecretCipher for LocalSecretCipher {
     }
 }
 
+/// Opens secrets written before they were sealed, and seals new ones.
+pub(crate) struct AcceptsPlaintext(pub Arc<dyn SecretCipher>);
+
+#[async_trait]
+impl SecretCipher for AcceptsPlaintext {
+    async fn seal(&self, tenant_id: &str, plaintext: &SecretString) -> Result<String, CipherError> {
+        self.0.seal(tenant_id, plaintext).await
+    }
+
+    async fn open(&self, tenant_id: &str, stored: &str) -> Result<SecretString, CipherError> {
+        if stored.starts_with(SCHEME) {
+            self.0.open(tenant_id, stored).await
+        } else {
+            Ok(SecretString::from(stored.to_owned()))
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -199,5 +219,17 @@ mod tests {
     fn derived_key_is_not_the_signing_key() {
         let c = LocalSecretCipher::from_signing_key(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
         assert_ne!(&c.key, b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    }
+
+    #[tokio::test]
+    async fn older_plaintext_secrets_still_open() {
+        let sealing: Arc<dyn SecretCipher> = Arc::new(LocalSecretCipher::from_signing_key(b"k"));
+        let cipher = AcceptsPlaintext(sealing);
+        let old = cipher.open("t", "whsec_old").await.unwrap();
+        assert_eq!(old.expose_secret(), "whsec_old");
+        let sealed = cipher.seal("t", &old).await.unwrap();
+        assert!(!sealed.contains("whsec_old"));
+        let back = cipher.open("t", &sealed).await.unwrap();
+        assert_eq!(back.expose_secret(), "whsec_old");
     }
 }

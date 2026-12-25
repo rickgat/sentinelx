@@ -19,6 +19,7 @@ pub mod grpc_reflect;
 pub mod header_enrichment;
 pub mod http_fingerprint;
 pub mod iac;
+pub mod injection;
 pub mod k8s_discovery;
 pub mod repo_sbom;
 pub mod sca;
@@ -37,6 +38,7 @@ pub use cspm::{parse_prowler_ocsf, CspmScanner, CspmScannerConfig, CSPM_SCANNER_
 pub use dns_resolver::{DnsResolverScanner, DnsScannerConfig};
 pub use http_fingerprint::{HttpFingerprintConfig, HttpFingerprintScanner};
 pub use iac::{parse_checkov_output, IacScanner, IacScannerConfig, IAC_SCANNER_ID};
+pub use injection::{InjectionScanner, InjectionScannerConfig, INJECTION_SCANNER_ID};
 pub use sca::{parse_grype_output, ScaScanner, ScaScannerConfig, SCA_SCANNER_ID};
 pub use secret::{parse_gitleaks_output, SecretScanner, SecretScannerConfig, SECRET_SCANNER_ID};
 pub use tcp_port_probe::{TcpPortProbeConfig, TcpPortProbeScanner};

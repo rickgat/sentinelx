@@ -23,6 +23,12 @@ pub struct ReportScheduleView {
     pub enabled: bool,
     /// RFC 3339 timestamp of the next scheduled run.
     pub next_run_at: String,
+    /// RFC 3339 timestamp of the last successful run.
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    /// Consecutive delivery failures; the schedule is disabled at five.
+    #[serde(default)]
+    pub failure_count: u32,
 }
 
 /// Request body for `POST /v1/reports/schedules`.

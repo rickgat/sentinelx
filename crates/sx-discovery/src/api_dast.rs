@@ -1213,6 +1213,51 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    // Live demo against a local vulnerable API fixture. Ignored so CI sends
+    // no payloads; run against a fixture you control with:
+    //   SX_DAST_TARGET=http://127.0.0.1:18098 \
+    //   SX_DAST_COLLECTION=/path/api.postman.json \
+    //   cargo test -p sx-discovery dast_finds_api_flaws_on_a_local_fixture -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "network: replays a Postman collection against a local fixture API"]
+    #[allow(
+        clippy::disallowed_methods,
+        clippy::disallowed_macros,
+        clippy::print_stdout,
+        clippy::expect_used
+    )]
+    async fn dast_finds_api_flaws_on_a_local_fixture() {
+        let base =
+            std::env::var("SX_DAST_TARGET").unwrap_or_else(|_| "http://127.0.0.1:18098".to_owned());
+        let coll_path = std::env::var("SX_DAST_COLLECTION").expect("set SX_DAST_COLLECTION");
+        let bytes = std::fs::read(&coll_path).unwrap();
+        let collection = PostmanCollection::parse(&bytes).unwrap();
+
+        let mut cfg = ApiDastConfig::new(Url::parse(&base).unwrap()).unwrap();
+        cfg.bearer = Some("test-token".to_owned());
+        cfg.idor_probe_ids = vec!["999".to_owned()];
+        cfg.restrict_to_base_origin = true;
+
+        let client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let report = run_dast(&client, &collection, &cfg).await.unwrap();
+
+        let ids: Vec<&str> = report
+            .findings
+            .iter()
+            .map(|f| f.check_id.as_str())
+            .collect();
+        println!(
+            "DAST requests_sent={} findings={:#?}",
+            report.requests_sent, report.findings
+        );
+        for want in ["auth-bypass", "idor", "insecure-cors", "verbose-error"] {
+            assert!(ids.contains(&want), "expected `{want}` in {ids:?}");
+        }
+    }
+
     fn fixture_collection(server: &str) -> String {
         format!(
             r#"{{

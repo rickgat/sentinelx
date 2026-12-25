@@ -6,13 +6,13 @@ import { apiPost, ApiError } from "@/lib/api-client";
 /**
  * Proxy for `POST /v1/copilot/chat`.
  *
- * Forwards a single-turn prompt to sx-api with the session bearer so the
+ * Forwards a prompt and the preceding turns to sx-api with the session bearer so the
  * token never reaches the browser. The prompt body is **never** logged
  * by this route — only the request id surfaced by the backend envelope
  * is bubbled back to the caller.
  *
  * Backend semantics:
- *   - 200: `{ data: { reply, model } }`
+ *   - 200: `{ data: { reply, model, sources, unverified_cves } }`
  *   - 422 UNPROCESSABLE_ENTITY: copilot disabled / credential-shaped
  *         prompt / config error. Surfaced verbatim so the client can
  *         render the upstream message inline.
@@ -22,14 +22,51 @@ import { apiPost, ApiError } from "@/lib/api-client";
 
 interface ChatBody {
   prompt?: unknown;
+  history?: unknown;
+}
+
+interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
 }
 
 interface ChatReply {
   reply: string;
   model: string;
+  sources: {
+    reference: string;
+    kind: string;
+    id: string;
+    title: string;
+    severity?: string;
+  }[];
+  unverified_cves: string[];
 }
 
 const MAX_PROMPT_CHARS = 4000;
+const MAX_TURNS = 20;
+const MAX_TURN_CHARS = 12000;
+
+/** Keep only well-formed turns, newest last, within the sx-api limits. */
+function parseHistory(raw: unknown): ChatTurn[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw
+    .filter(
+      (t): t is ChatTurn =>
+        typeof t === "object" &&
+        t !== null &&
+        ((t as ChatTurn).role === "user" ||
+          (t as ChatTurn).role === "assistant") &&
+        typeof (t as ChatTurn).content === "string",
+    )
+    .slice(-MAX_TURNS)
+    .map(({ role, content }) => ({
+      role,
+      content: content.slice(0, MAX_TURN_CHARS),
+    }));
+}
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const session = await auth();
@@ -80,7 +117,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     // NOTE: never log the `prompt` value — only its length, if at all.
     const data = await apiPost<ChatReply>(
       "/v1/copilot/chat",
-      { prompt },
+      { prompt, history: parseHistory(body.history) },
       session.accessToken,
     );
     return NextResponse.json({ data });

@@ -34,6 +34,26 @@ pub struct CollectEvidenceResponseView {
     pub bundle_sha256: String,
     /// Number of evidence files included in the bundle.
     pub files: u32,
+    /// The evidence files in the bundle.
+    #[serde(default)]
+    pub artifacts: Vec<EvidenceArtifactView>,
+}
+
+/// One collected evidence file.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EvidenceArtifactView {
+    /// File id.
+    pub id: String,
+    /// Control the file is evidence for.
+    pub control_id: String,
+    /// Storage key.
+    pub object_key: String,
+    /// Lowercase hex SHA-256 of the file.
+    pub sha256: String,
+    /// File size.
+    pub size_bytes: u64,
+    /// RFC 3339 collection time.
+    pub collected_at: String,
 }
 
 /// One row in [`ListBundlesResponseView`].
@@ -60,11 +80,8 @@ pub struct ListBundlesResponseView {
 
 /// `GET /v1/compliance/evidence/bundles/{id}/download` response body.
 ///
-/// Returns the metadata + a short-lived pre-signed download URL rather
-/// than streaming bytes through the gateway so the audit log records
-/// *who* asked for *which* bundle. The MVP's in-memory adapter returns
-/// an `s3://`-style placeholder; the production binding will substitute
-/// an `aws-sdk-s3` pre-signed URL.
+/// Carries the bundle itself, so every download passes the API and its
+/// audit log.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DownloadBundleResponseView {
     /// Run id.
@@ -73,10 +90,12 @@ pub struct DownloadBundleResponseView {
     pub bundle_key: String,
     /// Lowercase hex SHA-256.
     pub bundle_sha256: String,
-    /// Pre-signed URL valid for `expires_in_seconds`.
-    pub presigned_url: String,
-    /// Lifetime of the pre-signed URL in seconds.
-    pub expires_in_seconds: u32,
+    /// Suggested file name.
+    pub filename: String,
+    /// Size of the decoded bundle.
+    pub size_bytes: u64,
+    /// The bundle, base64-encoded.
+    pub inline_payload: String,
 }
 
 #[cfg(test)]

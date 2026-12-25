@@ -37,10 +37,13 @@ use sx_api::view::cloud_drift_view::{
 };
 use sx_cloud::controller::inventory::RunInventoryUseCase;
 use sx_cloud::drift::baseline::{self, BaselineFormat, BaselineParseError};
-use sx_cloud::drift::{CloudDriftService, DetectDriftError, DriftEntry, InMemoryCloudDriftService};
+use sx_cloud::drift::{CloudDriftService, DetectDriftError, DriftEntry};
 use sx_cloud::model::ListResourcesRequest;
 use tracing::{info, instrument, warn};
 use uuid::Uuid;
+
+use super::doc_store::DocStore;
+use super::durable::DocCloudDrift;
 
 /// Default page cap used on the live-inventory pull. Matches the
 /// validator-enforced upper bound on `POST /v1/cloud/inventory` so the
@@ -57,15 +60,18 @@ pub(crate) struct CloudDriftBundle {
 ///
 /// Both inputs are `Arc`-wrapped so the adapter can keep them live
 /// independently of the call sites that built them.
-pub(crate) fn build(inventory: Arc<RunInventoryUseCase>) -> CloudDriftBundle {
-    let service = Arc::new(InMemoryCloudDriftService::new());
+pub(crate) fn build(
+    inventory: Arc<RunInventoryUseCase>,
+    docs: Arc<dyn DocStore>,
+) -> CloudDriftBundle {
+    let service: Arc<dyn CloudDriftService> = Arc::new(DocCloudDrift::new(docs));
     let port: Arc<dyn CloudDriftPort> = Arc::new(CloudDriftAdapter { service, inventory });
     CloudDriftBundle { port }
 }
 
 /// In-process cloud-drift adapter.
 struct CloudDriftAdapter {
-    service: Arc<InMemoryCloudDriftService>,
+    service: Arc<dyn CloudDriftService>,
     inventory: Arc<RunInventoryUseCase>,
 }
 
@@ -380,7 +386,10 @@ Resources:
     fn adapter_with(out: Vec<CloudResource>) -> CloudDriftBundle {
         let conn: Arc<dyn CloudConnector> = Arc::new(StubConnector { out });
         let inv = Arc::new(RunInventoryUseCase::new(vec![conn]));
-        build(inv)
+        build(
+            inv,
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
     }
 
     fn tenant_id() -> String {

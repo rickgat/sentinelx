@@ -551,7 +551,7 @@ fn real_input(
 /// Non-numeric values, missing keys, missing or non-object metadata, and
 /// `NaN` / `±inf` all collapse to the `1.0` identity factor so the rest
 /// of the pipeline can stay infallible.
-fn extract_factor(view: &FindingView, key: &str) -> f64 {
+pub(crate) fn extract_factor(view: &FindingView, key: &str) -> f64 {
     let raw = view
         .metadata
         .as_ref()

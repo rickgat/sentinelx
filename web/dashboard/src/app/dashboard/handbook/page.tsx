@@ -294,14 +294,14 @@ export default async function HandbookPage() {
           id="safety"
           title="Safety / Kill-switch"
           icon={ShieldAlert}
-          summary="Single-trip global stop for every running technique / job."
+          summary="One stop for every running scan and simulation of your organisation."
         >
           <p className="text-sm">
             One <code>POST /v1/safety/kill-switch</code> aborts every running
-            BAS technique, SOAR workflow, and continuous-validation job across
-            the monolith. The trip is persisted to the audit chain and
-            propagated via the <code>sentinelx.killswitch</code> Redis channel
-            (or the in-memory equivalent when Redis is disabled).
+            scan, BAS technique and continuous-validation job of your tenant.
+            It survives restarts and is written to the audit chain with its
+            reason. Releasing it takes two different administrators on the
+            Safety page.
           </p>
           <Tip>
             The kill-switch is the recommended response to runaway chaos

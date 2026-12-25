@@ -4,7 +4,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sx_iam::domain::Permission;
 use validator::Validate;
 
@@ -12,11 +12,11 @@ use crate::controller::map_engagement;
 use crate::error::ApiError;
 use crate::extractor::json::ValidatedJson;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::port::KillSwitchTrigger;
+use crate::port::{KillSwitchState, KillSwitchTrigger};
 use crate::state::AppState;
 use crate::view::envelope::ApiResponse;
 
-/// Kill-switch trigger request body.
+/// Body of a trip or a release.
 #[derive(Debug, Deserialize, Validate)]
 pub struct KillSwitchView {
     /// Operator-supplied reason. Required, max 1k characters.
@@ -24,11 +24,18 @@ pub struct KillSwitchView {
     pub reason: String,
 }
 
-/// Kill-switch state response.
-#[derive(Debug, Clone, Serialize)]
-pub struct KillSwitchStateView {
-    /// `true` when the switch is currently engaged.
-    pub tripped: bool,
+/// `GET /v1/safety/kill-switch` — readable by every user of the tenant, so
+/// anyone can see why a scan was refused.
+pub async fn state(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+) -> Result<Json<ApiResponse<KillSwitchState>>, ApiError> {
+    let view = state
+        .kill_switch
+        .state(&user.claims.tenant_id)
+        .await
+        .map_err(map_engagement)?;
+    Ok(Json(ApiResponse::ok(view)))
 }
 
 /// `POST /v1/safety/kill-switch`
@@ -38,31 +45,42 @@ pub async fn trip(
     ValidatedJson(req): ValidatedJson<KillSwitchView>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin(&user)?;
-    let trigger = KillSwitchTrigger {
-        actor: user.claims.sub.clone(),
-        reason: req.reason,
-    };
-    state
+    let view = state
         .kill_switch
-        .trip(trigger)
+        .trip(trigger(user, req))
         .await
         .map_err(map_engagement)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(ApiResponse::ok(KillSwitchStateView { tripped: true })),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(ApiResponse::ok(view))))
+}
+
+/// `DELETE /v1/safety/kill-switch` — two different people must call this.
+pub async fn release(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    ValidatedJson(req): ValidatedJson<KillSwitchView>,
+) -> Result<Json<ApiResponse<KillSwitchState>>, ApiError> {
+    require_admin(&user)?;
+    let view = state
+        .kill_switch
+        .release(trigger(user, req))
+        .await
+        .map_err(map_engagement)?;
+    Ok(Json(ApiResponse::ok(view)))
+}
+
+fn trigger(user: AuthenticatedUser, req: KillSwitchView) -> KillSwitchTrigger {
+    KillSwitchTrigger {
+        tenant_id: user.claims.tenant_id,
+        actor: user.claims.sub,
+        reason: req.reason,
+    }
 }
 
 fn require_admin(user: &AuthenticatedUser) -> Result<(), ApiError> {
     let Ok(required) = Permission::parse("safety:trip") else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        // Exact match or wildcard on either half.
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

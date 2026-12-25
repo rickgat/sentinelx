@@ -104,6 +104,12 @@ audit log records the trip with the full request body.
 Resetting the kill switch requires the **two-person rule** (see Stage
 4): two distinct operator approvals before the reset is applied.
 
+**As implemented:** the switch is per tenant, taken from the caller's
+token; the body carries only `reason`, and `safety:trip` is required.
+`GET` reads the state and `DELETE` asks for (first person) or confirms
+(second person) the reset. The state is stored in `tenant_documents` and
+re-engaged at start-up.
+
 ### Stage 2: Mode gate
 
 Each engagement has a **mode ladder** that bounds what techniques can

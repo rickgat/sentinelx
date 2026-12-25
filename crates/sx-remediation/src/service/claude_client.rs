@@ -327,7 +327,7 @@ mod tests {
             model: "claude-3-5-sonnet-latest".to_string(),
             max_tokens: 256,
             temperature: 0.2,
-            external_targets: Vec::new(),
+            ..AiCopilotConfig::default()
         }
     }
 

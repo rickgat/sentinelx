@@ -57,14 +57,17 @@ use sx_integrations::bugbounty::{
     BugBountyAuditSink, BugBountyConfigStore, BugBountyConnectionConfig, BugBountyConnector,
     BugBountyKind, BugcrowdConnector, BugcrowdCredentials, CanonicalFinding, ConfigError,
     ConnectorError, DedupResult, Deduplicator, ExistingFinding, HackerOneConnector,
-    HackerOneCredentials, InMemoryBugBountyConfigStore, RecordingAuditSink, TriagedFinding,
-    WebhookError, BUGCROWD_BASE_URL, DEDUP_THRESHOLD, HACKERONE_BASE_URL, MIN_PUSH_SEVERITY,
+    HackerOneCredentials, RecordingAuditSink, TriagedFinding, WebhookError, BUGCROWD_BASE_URL,
+    DEDUP_THRESHOLD, HACKERONE_BASE_URL, MIN_PUSH_SEVERITY,
 };
 use sx_integrations::siem::Severity;
-use sx_secrets::{InMemoryProvider, SecretsProvider};
+use sx_secrets::SecretsProvider;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tracing::{debug, warn};
+
+use super::doc_store::DocStore;
+use super::durable::DocBugBountyConfigStore;
 
 /// Bundle returned to the composition root.
 pub(crate) struct BugBountyBundle {
@@ -72,15 +75,19 @@ pub(crate) struct BugBountyBundle {
     pub bugbounty: Arc<dyn BugBountyPort>,
 }
 
-/// Build the bug-bounty adapter with the default in-memory dependencies.
+/// Build the bug-bounty adapter.
 ///
 /// The composition root supplies a shared `reqwest::Client` so the
 /// connector path reuses the same connection pool as the rest of the
 /// outbound integrations and a `FindingRepositoryPort` so the inbound
 /// dedupe pipeline iterates the canonical finding corpus.
-pub(crate) fn build(http: Client, findings: Arc<dyn FindingRepositoryPort>) -> BugBountyBundle {
-    let secrets: Arc<dyn SecretsProvider> = Arc::new(InMemoryProvider::new());
-    let store: Arc<dyn BugBountyConfigStore> = Arc::new(InMemoryBugBountyConfigStore::new());
+pub(crate) fn build(
+    http: Client,
+    findings: Arc<dyn FindingRepositoryPort>,
+    docs: Arc<dyn DocStore>,
+    secrets: Arc<dyn SecretsProvider>,
+) -> BugBountyBundle {
+    let store: Arc<dyn BugBountyConfigStore> = Arc::new(DocBugBountyConfigStore::new(docs));
     let audit = Arc::new(RecordingAuditSink::new());
     BugBountyBundle {
         bugbounty: Arc::new(BugBountyAdapter::new(store, secrets, http, findings, audit)),
@@ -235,7 +242,7 @@ fn map_config_err(err: ConfigError) -> BugBountyPortError {
         ConfigError::NotFound | ConfigError::MissingSecret { .. } => BugBountyPortError::NotFound,
         ConfigError::SecretsUnauthorized => BugBountyPortError::Unauthorized,
         ConfigError::Invalid(m) => BugBountyPortError::Invalid(m),
-        ConfigError::Secrets(m) => BugBountyPortError::Dependency(m),
+        ConfigError::Secrets(m) | ConfigError::Store(m) => BugBountyPortError::Dependency(m),
     }
 }
 
@@ -716,7 +723,9 @@ mod tests {
     use sha2::Sha256;
     use sx_api::view::bugbounty_view::BugBountyFindingInput;
     use sx_api::view::finding_view::FindingView;
+    use sx_integrations::bugbounty::InMemoryBugBountyConfigStore;
     use sx_integrations::bugbounty::{BUGCROWD_SIGNATURE_HEADER, HACKERONE_SIGNATURE_HEADER};
+    use sx_secrets::InMemoryProvider;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

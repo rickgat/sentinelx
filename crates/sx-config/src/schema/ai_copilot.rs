@@ -22,6 +22,27 @@ fn default_ai_copilot_model() -> String {
     "claude-3-5-sonnet-latest".to_string()
 }
 
+/// Default per-completion deadline. Local models on modest hardware need far
+/// longer than a hosted API.
+const fn default_ai_copilot_timeout_secs() -> u64 {
+    120
+}
+
+/// Which backend serves copilot completions.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AiProvider {
+    /// Anthropic Messages API (requires `api_key`).
+    #[default]
+    Anthropic,
+    /// A self-hosted Ollama server; finding data stays on infrastructure the
+    /// operator controls.
+    Ollama,
+}
+
+/// Default Ollama endpoint.
+pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
+
 /// Default cap on output tokens passed verbatim to the Messages API as
 /// `max_tokens`.
 const fn default_ai_copilot_max_tokens() -> u32 {
@@ -144,7 +165,20 @@ pub struct AiCopilotConfig {
     /// that surfaces a deterministic error on any completion attempt.
     pub enabled: bool,
 
-    /// Anthropic API key. Mandatory iff `enabled`.
+    /// Completion backend. Defaults to `anthropic`.
+    #[serde(default)]
+    pub provider: AiProvider,
+
+    /// Base URL of the Ollama server (`provider: ollama` only). Defaults to
+    /// [`DEFAULT_OLLAMA_BASE_URL`].
+    #[serde(default)]
+    pub base_url: Option<String>,
+
+    /// Per-completion deadline in seconds for the Ollama backend.
+    #[serde(default = "default_ai_copilot_timeout_secs")]
+    pub request_timeout_secs: u64,
+
+    /// Anthropic API key. Mandatory iff `enabled` with `provider: anthropic`.
     ///
     /// Wrapped in [`SecretString`] so the value never appears in `Debug`
     /// output, panic messages, or `tracing` logs. The remediation crate
@@ -179,6 +213,9 @@ impl Default for AiCopilotConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: AiProvider::default(),
+            base_url: None,
+            request_timeout_secs: default_ai_copilot_timeout_secs(),
             api_key: SecretString::from(String::new()),
             model: default_ai_copilot_model(),
             max_tokens: default_ai_copilot_max_tokens(),
@@ -189,6 +226,37 @@ impl Default for AiCopilotConfig {
 }
 
 impl AiCopilotConfig {
+    /// The Ollama base URL in effect.
+    #[must_use]
+    pub fn ollama_base_url(&self) -> &str {
+        self.base_url.as_deref().unwrap_or(DEFAULT_OLLAMA_BASE_URL)
+    }
+
+    fn check_ollama(&self) -> Result<(), crate::ConfigError> {
+        let ok = url::Url::parse(self.ollama_base_url())
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+        if !ok {
+            return Err(crate::ConfigError::invalid(
+                "ai_copilot.base_url",
+                "must be an http(s) URL",
+            ));
+        }
+        // Catches `provider` switched while `model` kept its Claude default.
+        if self.model.trim().starts_with("claude") {
+            return Err(crate::ConfigError::invalid(
+                "ai_copilot.model",
+                "names a Claude model but provider is ollama (e.g. use \"qwen3.5:9b\")",
+            ));
+        }
+        if self.request_timeout_secs == 0 {
+            return Err(crate::ConfigError::invalid(
+                "ai_copilot.request_timeout_secs",
+                "must be > 0",
+            ));
+        }
+        Ok(())
+    }
+
     /// Cross-field invariants. Disabled configs always pass; enabled
     /// configs must supply a non-empty `api_key` + non-empty `model` +
     /// `max_tokens > 0` + finite `temperature in [0.0, 1.0]`.
@@ -208,8 +276,13 @@ impl AiCopilotConfig {
         if !self.enabled {
             return Ok(());
         }
-        if crate::secret::is_empty(&self.api_key) {
-            return Err(crate::ConfigError::missing("ai_copilot.api_key"));
+        match self.provider {
+            AiProvider::Anthropic => {
+                if crate::secret::is_empty(&self.api_key) {
+                    return Err(crate::ConfigError::missing("ai_copilot.api_key"));
+                }
+            }
+            AiProvider::Ollama => self.check_ollama()?,
         }
         if self.model.trim().is_empty() {
             return Err(crate::ConfigError::missing("ai_copilot.model"));
@@ -249,7 +322,7 @@ mod tests {
             model: "claude-3-5-sonnet-latest".to_string(),
             max_tokens: 1024,
             temperature: 0.2,
-            external_targets: Vec::new(),
+            ..AiCopilotConfig::default()
         }
     }
 
@@ -280,6 +353,22 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ollama_needs_no_api_key_but_rejects_claude_model_and_bad_url() {
+        let mut cfg = AiCopilotConfig {
+            enabled: true,
+            provider: super::AiProvider::Ollama,
+            model: "qwen3.5:9b".to_string(),
+            ..AiCopilotConfig::default()
+        };
+        cfg.check_invariants().expect("keyless ollama is valid");
+        cfg.base_url = Some("file:///etc".to_string());
+        assert!(cfg.check_invariants().is_err());
+        cfg.base_url = None;
+        cfg.model = "claude-3-5-sonnet-latest".to_string();
+        assert!(cfg.check_invariants().is_err());
     }
 
     #[test]

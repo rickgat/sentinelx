@@ -61,10 +61,27 @@ use crate::view::risk_view::{
 /// Reasoning for a kill-switch trip — recorded on the audit log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KillSwitchTrigger {
+    /// Tenant whose scans stop or resume.
+    pub tenant_id: String,
     /// Operator user id (uuid).
     pub actor: String,
     /// Human-readable reason.
     pub reason: String,
+}
+
+/// Kill-switch state of one tenant.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillSwitchState {
+    /// Whether every scan and simulation of the tenant is stopped.
+    pub tripped: bool,
+    /// Why it was tripped.
+    pub reason: Option<String>,
+    /// User id of who tripped it.
+    pub tripped_by: Option<String>,
+    /// RFC 3339 time of the trip.
+    pub tripped_at: Option<String>,
+    /// User id of who asked for the release; a second person must confirm.
+    pub release_requested_by: Option<String>,
 }
 
 /// Generic error returned by the engagement port.
@@ -180,8 +197,9 @@ pub trait OidcExchangePort: Send + Sync {
 /// Revokes a session (logout).
 #[async_trait]
 pub trait LogoutPort: Send + Sync {
-    /// Mark the session identified by `jti` as revoked.
-    async fn revoke(&self, jti: &str) -> Result<(), IamError>;
+    /// Revoke the access token `jti` and the whole session `sid`, so the
+    /// session's refresh token stops working too.
+    async fn revoke(&self, jti: &str, sid: &str) -> Result<(), IamError>;
 }
 
 /// Engagement-management use cases.
@@ -225,15 +243,25 @@ pub trait EngagementServicePort: Send + Sync {
     ) -> Result<EngagementView, EngagementPortError>;
 }
 
-/// Kill-switch — flips the global "stop all scans" bit.
+/// Kill-switch — stops every scan and simulation of one tenant.
 #[async_trait]
 pub trait KillSwitchPort: Send + Sync {
     /// Trip the kill switch. The implementation is responsible for
     /// recording the audit event.
-    async fn trip(&self, trigger: KillSwitchTrigger) -> Result<(), EngagementPortError>;
+    async fn trip(
+        &self,
+        trigger: KillSwitchTrigger,
+    ) -> Result<KillSwitchState, EngagementPortError>;
 
-    /// Return whether the kill switch is currently engaged.
-    async fn is_tripped(&self) -> Result<bool, EngagementPortError>;
+    /// Ask for, or confirm, the release. It takes two different people:
+    /// the first call records the request, the second releases.
+    async fn release(
+        &self,
+        trigger: KillSwitchTrigger,
+    ) -> Result<KillSwitchState, EngagementPortError>;
+
+    /// Current state for `tenant_id`.
+    async fn state(&self, tenant_id: &str) -> Result<KillSwitchState, EngagementPortError>;
 }
 
 /// Risk-calculation use case.
@@ -465,8 +493,14 @@ pub enum Phase3PortError {
 /// HTTP surface.
 #[async_trait]
 pub trait BasRunPort: Send + Sync {
-    /// Execute a BAS run with the requested technique and mode.
-    async fn run(&self, req: BasRunRequestView) -> Result<BasRunResponseView, Phase3PortError>;
+    /// Execute a BAS run with the requested technique and mode on behalf of
+    /// `tenant_id`. An engagement outside that tenant is
+    /// [`Phase3PortError::NotFound`].
+    async fn run(
+        &self,
+        tenant_id: &str,
+        req: BasRunRequestView,
+    ) -> Result<BasRunResponseView, Phase3PortError>;
 }
 
 /// HTTP-header scanner port.
@@ -486,10 +520,11 @@ pub trait HttpHeaderScannerPort: Send + Sync {
         tenant_id: String,
     ) -> Result<crate::view::scan_view::ScanRecord, Phase3PortError>;
 
-    /// List recorded scans newest-first. When `engagement_id` is `Some`,
-    /// only entries with a matching engagement context are returned.
+    /// List `tenant_id`'s recorded scans newest-first. When `engagement_id`
+    /// is `Some`, only entries with a matching engagement are returned.
     async fn list(
         &self,
+        tenant_id: &str,
         engagement_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<crate::view::scan_view::ScanRecord>, Phase3PortError>;
@@ -523,12 +558,13 @@ pub trait BasRunHistoryPort: Send + Sync {
         entry: crate::view::bas_view::BasRunHistoryView,
     ) -> Result<(), Phase3PortError>;
 
-    /// List runs, newest-first. When `engagement_id` is `Some`, only
-    /// entries with a matching `engagement_id` are returned. `limit` is
+    /// List `tenant_id`'s runs, newest-first. When `engagement_id` is `Some`,
+    /// only entries with a matching `engagement_id` are returned. `limit` is
     /// clamped by the controller and the adapter — at minimum the adapter
     /// MUST cap at 1000 entries to avoid unbounded responses.
     async fn list(
         &self,
+        tenant_id: &str,
         engagement_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<crate::view::bas_view::BasRunHistoryView>, Phase3PortError>;
@@ -572,6 +608,15 @@ pub trait BasChainPort: Send + Sync {
     ) -> Result<crate::view::bas_view::ChainRunView, Phase3PortError>;
 }
 
+/// The authenticated principal giving a BAS approval.
+#[derive(Debug, Clone)]
+pub struct ApprovalActor {
+    /// Tenant from the access token.
+    pub tenant_id: String,
+    /// User id (`sub`) from the access token.
+    pub user_id: String,
+}
+
 /// Persistent BAS approval port — backs the two-person rule for any
 /// `safe_interactive` (and future `active_exploit`) run.
 ///
@@ -582,11 +627,24 @@ pub trait BasChainPort: Send + Sync {
 /// HTTP `409 Conflict` envelope.
 #[async_trait]
 pub trait ApprovalPort: Send + Sync {
-    /// Persist a new approval row.
-    async fn record(&self, req: RecordApprovalRequest) -> Result<ApprovalView, Phase3PortError>;
+    /// Persist an approval given by `actor`.
+    ///
+    /// The approver is `actor`, never a name taken from the request:
+    /// otherwise one operator could satisfy the two-person rule alone. An
+    /// engagement outside the actor's tenant is [`Phase3PortError::NotFound`].
+    async fn record(
+        &self,
+        actor: &ApprovalActor,
+        req: RecordApprovalRequest,
+    ) -> Result<ApprovalView, Phase3PortError>;
 
-    /// List every approval bound to `engagement_id`, oldest-first.
-    async fn list(&self, engagement_id: &str) -> Result<Vec<ApprovalView>, Phase3PortError>;
+    /// List `tenant_id`'s approvals, oldest-first, optionally for a single
+    /// engagement.
+    async fn list(
+        &self,
+        tenant_id: &str,
+        engagement_id: Option<&str>,
+    ) -> Result<Vec<ApprovalView>, Phase3PortError>;
 
     /// Count distinct approver emails recorded against
     /// `(engagement_id, technique_id)`. Used by the BAS run handler to
@@ -594,6 +652,7 @@ pub trait ApprovalPort: Send + Sync {
     /// (and eventually `active_exploit`) runs.
     async fn count_distinct_approvers(
         &self,
+        tenant_id: &str,
         engagement_id: &str,
         technique_id: &str,
     ) -> Result<u32, Phase3PortError>;
@@ -986,10 +1045,9 @@ pub trait ScheduleValidationPort: Send + Sync {
         req: ScheduleValidationInput,
     ) -> Result<AutonomyEngineId, Phase3PortError>;
 
-    /// Cancel a previously scheduled engine. Returns
-    /// [`Phase3PortError::NotFound`] when `id` does not match a live
-    /// engine.
-    async fn cancel(&self, id: &AutonomyEngineId) -> Result<(), Phase3PortError>;
+    /// Cancel one of `tenant_id`'s engines. Returns
+    /// [`Phase3PortError::NotFound`] when it has no engine `id`.
+    async fn cancel(&self, tenant_id: &str, id: &AutonomyEngineId) -> Result<(), Phase3PortError>;
 }
 
 /// Cloud-inventory port.
@@ -1317,8 +1375,20 @@ pub trait CustomerAuthPort: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// Copilot port (single-turn LLM chat)
+// Copilot port (LLM chat grounded in workspace data)
 // ---------------------------------------------------------------------------
+
+/// Workspace data a chat may draw on, taken from the caller's permissions.
+///
+/// `copilot:use` alone must not reveal findings or assets the caller could
+/// not read directly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopilotDataAccess {
+    /// Caller holds `finding:read`.
+    pub findings: bool,
+    /// Caller holds `asset:read`.
+    pub assets: bool,
+}
 
 /// AI Copilot chat port.
 ///
@@ -1331,7 +1401,8 @@ pub trait CustomerAuthPort: Send + Sync {
 ///
 /// ## Endpoint
 ///
-/// - `POST /v1/copilot/chat` — single-turn chat. RBAC: `copilot:use`.
+/// - `POST /v1/copilot/chat` — chat. RBAC: `copilot:use`, plus
+///   `finding:read` / `asset:read` for the data behind the answer.
 ///
 /// ## Security contract
 ///
@@ -1344,8 +1415,8 @@ pub trait CustomerAuthPort: Send + Sync {
 /// the existing translation table — see [`crate::controller::map_phase3`].
 #[async_trait]
 pub trait CopilotPort: Send + Sync {
-    /// Send `prompt` to the LLM backend and return the assistant reply
-    /// plus the model identifier.
+    /// Answer `req.prompt` from the tenant's workspace data, limited to what
+    /// `access` allows, and return the reply with the records it cites.
     ///
     /// `tenant_id` is required so that the adapter can route any
     /// state-changing actions the prompt declares (see the
@@ -1360,8 +1431,25 @@ pub trait CopilotPort: Send + Sync {
         &self,
         tenant_id: &str,
         user_id: &str,
-        prompt: &str,
+        req: &crate::view::copilot_view::CopilotChatRequest,
+        access: CopilotDataAccess,
     ) -> Result<crate::view::copilot_view::CopilotChatResponse, Phase3PortError>;
+
+    /// Interpret one stored finding: plain-language explanation, business
+    /// impact and next action, plus cited vendor remediation when the
+    /// finding carries a CVE. Advisory only; changes no state.
+    ///
+    /// The caller has already resolved `finding` within `tenant_id`.
+    async fn analyze_finding(
+        &self,
+        _tenant_id: &str,
+        _user_id: &str,
+        _finding: &crate::view::finding_view::FindingView,
+    ) -> Result<crate::view::copilot_view::FindingAnalysisView, Phase3PortError> {
+        Err(Phase3PortError::Dependency(
+            "finding analysis is not configured".into(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1484,6 +1572,18 @@ pub trait EngagementTransitionPort: Send + Sync {
         engagement_id: &str,
         approver: &str,
     ) -> Result<EngagementView, EngagementPortError>;
+
+    /// Report proof-of-control status for every target in scope, with the
+    /// DNS TXT record to publish for each unverified domain.
+    async fn domain_verification(
+        &self,
+        _tenant_id: &str,
+        _engagement_id: &str,
+    ) -> Result<crate::view::engagement_view::DomainVerificationView, EngagementPortError> {
+        Err(EngagementPortError::Dependency(
+            "domain verification is not configured".into(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1634,6 +1734,22 @@ pub trait AuditQueryPort: Send + Sync {
     /// Implementations MUST cap output at
     /// [`crate::view::audit_view::MAX_EXPORT_ENTRIES`] entries.
     async fn export_ndjson(&self, since: Option<String>) -> Result<Vec<u8>, Phase3PortError>;
+}
+
+/// Records operator decisions on findings, with the operator's comment, in
+/// the audit chain. A failed append is logged by the implementation: the
+/// decision itself has already been stored.
+#[async_trait]
+pub trait AuditWritePort: Send + Sync {
+    /// `actor` set the status of `finding_id` to `status`.
+    async fn finding_status_changed(
+        &self,
+        tenant_id: &str,
+        actor: &str,
+        finding_id: &str,
+        status: &str,
+        comment: Option<&str>,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2317,6 +2433,7 @@ pub enum LogRateLimitError {
 /// `try_acquire` is called on every `POST /v1/logs/ingest`; admin
 /// `set_tier` is called from
 /// `PUT /v1/admin/log-ingest/tiers/{tenant_id}`.
+#[async_trait]
 pub trait LogRateLimitPort: Send + Sync {
     /// Attempt to consume one token for the supplied `(tenant_id,
     /// endpoint)` pair. Returns the decision the controller projects
@@ -2325,7 +2442,7 @@ pub trait LogRateLimitPort: Send + Sync {
 
     /// Set the tier (and optional override) for one tenant. Returns the
     /// effective rates post-mutation.
-    fn set_tier(
+    async fn set_tier(
         &self,
         tenant_id: &str,
         tier: &str,
@@ -2901,6 +3018,50 @@ pub trait PentestPort: Send + Sync {
         tenant_id: &str,
         limit: usize,
     ) -> Result<Vec<crate::view::pentest_view::PentestRunSummaryView>, PentestPortError>;
+}
+
+/// AI test operator: from a goal and expected outcomes to a judged result.
+///
+/// Implementations run every test through [`PentestPort`], so the engagement
+/// scope, rules of engagement and kill switch apply unchanged.
+#[async_trait]
+pub trait OperatorPort: Send + Sync {
+    /// Build a plan. Touches no target.
+    async fn plan(
+        &self,
+        tenant_id: &str,
+        actor: &str,
+        request: crate::view::operator_view::PlanMissionRequest,
+    ) -> Result<crate::view::operator_view::MissionView, EngagementPortError>;
+
+    /// Start a planned mission in the background.
+    async fn start(
+        &self,
+        tenant_id: &str,
+        actor: &str,
+        id: &str,
+    ) -> Result<crate::view::operator_view::MissionView, EngagementPortError>;
+
+    /// Ask a running mission to stop.
+    async fn stop(
+        &self,
+        tenant_id: &str,
+        actor: &str,
+        id: &str,
+    ) -> Result<crate::view::operator_view::MissionView, EngagementPortError>;
+
+    /// Fetch one mission.
+    async fn get(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<crate::view::operator_view::MissionView, EngagementPortError>;
+
+    /// Recent missions, newest first.
+    async fn list(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<crate::view::operator_view::MissionView>, EngagementPortError>;
 }
 
 // ---------------------------------------------------------------------------

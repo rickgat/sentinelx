@@ -482,6 +482,7 @@ pub async fn set_tenant_tier(
     let snapshot = state
         .log_rate_limit
         .set_tier(&tenant_id, &req.tier, req.override_rate_per_sec)
+        .await
         .map_err(map_log_rate_limit)?;
     tracing::info!(
         target: "audit",
@@ -566,11 +567,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

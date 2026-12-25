@@ -12,6 +12,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use uuid::Uuid;
+
 use crate::error::SoarError;
 
 /// One executable action variant.
@@ -58,6 +60,9 @@ pub enum Action {
         /// trigger payload when omitted.
         #[serde(default)]
         payload: Option<serde_json::Value>,
+        /// Receiver the signed event is POSTed to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     /// No-op action useful for tests + dashboard dry-runs. Returns its
     /// `tag` as detail so the run log can echo it.
@@ -118,11 +123,12 @@ pub enum ActionStatus {
 /// adapter consumes.
 #[async_trait]
 pub trait ActionExecutor: Send + Sync {
-    /// Execute `action` against `trigger_payload` and return free-form
+    /// Execute `action` of a `tenant_id` workflow against `trigger_payload` and return free-form
     /// detail (e.g. HTTP status, webhook id). Errors propagate as
     /// [`SoarError::ActionFailed`] in the executor frame.
     async fn execute(
         &self,
+        tenant_id: Uuid,
         action: &Action,
         trigger_payload: &serde_json::Value,
     ) -> Result<serde_json::Value, SoarError>;
@@ -186,6 +192,7 @@ mod tests {
     impl ActionExecutor for Echo {
         async fn execute(
             &self,
+            _tenant_id: Uuid,
             action: &Action,
             _payload: &serde_json::Value,
         ) -> Result<serde_json::Value, SoarError> {
@@ -210,6 +217,7 @@ mod tests {
         let a = Action::EmitWebhook {
             topic: "x".into(),
             payload: None,
+            url: None,
         };
         assert_eq!(a.kind(), "emit_webhook");
         let a = Action::Noop { tag: "x".into() };

@@ -27,9 +27,7 @@
 //! the replay engine, which itself redacts the header before any
 //! tracing event is emitted.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -43,8 +41,10 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+use super::doc_store::{DocStore, Docs};
+
 /// Per-tenant cap on the in-memory scan history.
-const MAX_HISTORY_PER_TENANT: usize = 100;
+const MAX_HISTORY_PER_TENANT: u32 = 100;
 
 /// Engagement authorisation seam for an API DAST target.
 ///
@@ -78,7 +78,10 @@ pub(crate) struct ApiDastBundle {
 ///
 /// # Errors
 /// Returns an error when the HTTP client cannot be constructed.
-pub(crate) fn build(authorizer: Arc<dyn DastScopeAuthorizer>) -> anyhow::Result<ApiDastBundle> {
+pub(crate) fn build(
+    authorizer: Arc<dyn DastScopeAuthorizer>,
+    docs: Arc<dyn DocStore>,
+) -> anyhow::Result<ApiDastBundle> {
     let client = reqwest::Client::builder()
         .user_agent("SentinelX-Monolith/0.1")
         .redirect(reqwest::redirect::Policy::none())
@@ -86,7 +89,7 @@ pub(crate) fn build(authorizer: Arc<dyn DastScopeAuthorizer>) -> anyhow::Result<
         .build()
         .map_err(|e| anyhow::anyhow!("api-dast http client: {e}"))?;
     Ok(ApiDastBundle {
-        api_dast: Arc::new(ApiDastAdapter::new(client, authorizer)),
+        api_dast: Arc::new(ApiDastAdapter::new(client, authorizer, docs)),
     })
 }
 
@@ -94,7 +97,7 @@ pub(crate) fn build(authorizer: Arc<dyn DastScopeAuthorizer>) -> anyhow::Result<
 pub(crate) struct ApiDastAdapter {
     client: reqwest::Client,
     authorizer: Arc<dyn DastScopeAuthorizer>,
-    history: Mutex<HashMap<String, Vec<ApiDastScanResultView>>>,
+    history: Docs<ApiDastScanResultView>,
 }
 
 impl std::fmt::Debug for ApiDastAdapter {
@@ -104,22 +107,15 @@ impl std::fmt::Debug for ApiDastAdapter {
 }
 
 impl ApiDastAdapter {
-    fn new(client: reqwest::Client, authorizer: Arc<dyn DastScopeAuthorizer>) -> Self {
+    fn new(
+        client: reqwest::Client,
+        authorizer: Arc<dyn DastScopeAuthorizer>,
+        docs: Arc<dyn DocStore>,
+    ) -> Self {
         Self {
             client,
             authorizer,
-            history: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn record(&self, tenant_id: &str, view: ApiDastScanResultView) {
-        let Ok(mut guard) = self.history.lock() else {
-            return;
-        };
-        let entry = guard.entry(tenant_id.to_owned()).or_default();
-        entry.insert(0, view);
-        if entry.len() > MAX_HISTORY_PER_TENANT {
-            entry.truncate(MAX_HISTORY_PER_TENANT);
+            history: Docs::new(docs, "api_dast_scan", MAX_HISTORY_PER_TENANT),
         }
     }
 }
@@ -216,7 +212,10 @@ impl ApiDastPort for ApiDastAdapter {
             requests_sent: report.requests_sent,
             findings: report.findings.into_iter().map(project_finding).collect(),
         };
-        self.record(tenant_id, view.clone());
+        self.history
+            .put(tenant_id, &view.scan_id, &view)
+            .await
+            .map_err(|e| ApiDastPortError::Internal(e.to_string()))?;
         Ok(view)
     }
 
@@ -228,18 +227,12 @@ impl ApiDastPort for ApiDastAdapter {
         if tenant_id.is_empty() {
             return Err(ApiDastPortError::Invalid("tenant id is empty".into()));
         }
-        let Ok(guard) = self.history.lock() else {
-            return Err(ApiDastPortError::Internal(
-                "api_dast history mutex poisoned".into(),
-            ));
-        };
-        let items = guard
-            .get(tenant_id)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .take(limit)
-            .collect();
+        let mut items = self
+            .history
+            .all(tenant_id)
+            .await
+            .map_err(|e| ApiDastPortError::Internal(e.to_string()))?;
+        items.truncate(limit);
         Ok(items)
     }
 }
@@ -285,7 +278,11 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let bundle = build(Arc::new(DenyAll)).unwrap();
+        let bundle = build(
+            Arc::new(DenyAll),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
+        .unwrap();
         let raw = fixture_collection(&server.uri());
         let err = bundle
             .api_dast
@@ -318,7 +315,11 @@ mod tests {
     #[tokio::test]
     async fn scan_without_engagement_id_is_denied() {
         let server = MockServer::start().await;
-        let bundle = build(allow_all()).unwrap();
+        let bundle = build(
+            allow_all(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
+        .unwrap();
         let raw = fixture_collection(&server.uri());
         let empty = ApiDastScope {
             engagement_id: "  ".into(),
@@ -370,7 +371,11 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
             .mount(&server)
             .await;
-        let bundle = build(allow_all()).unwrap();
+        let bundle = build(
+            allow_all(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
+        .unwrap();
         let raw = fixture_collection(&server.uri());
         let result = bundle
             .api_dast
@@ -437,7 +442,11 @@ mod tests {
 }}"#,
             off = off_scope.uri()
         );
-        let bundle = build(allow_all()).unwrap();
+        let bundle = build(
+            allow_all(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
+        .unwrap();
         let result = bundle
             .api_dast
             .scan(
@@ -481,7 +490,11 @@ mod tests {
             )
             .mount(&in_scope)
             .await;
-        let bundle = build(allow_all()).unwrap();
+        let bundle = build(
+            allow_all(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
+        .unwrap();
         let raw = fixture_collection(&in_scope.uri());
         bundle
             .api_dast
@@ -504,7 +517,11 @@ mod tests {
 
     #[tokio::test]
     async fn scan_rejects_empty_collection() {
-        let bundle = build(allow_all()).unwrap();
+        let bundle = build(
+            allow_all(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
+        .unwrap();
         let err = bundle
             .api_dast
             .scan("t", &scope(), b"", "http://example.com", None, Vec::new())
@@ -515,7 +532,11 @@ mod tests {
 
     #[tokio::test]
     async fn scan_rejects_bad_base_url() {
-        let bundle = build(allow_all()).unwrap();
+        let bundle = build(
+            allow_all(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
+        .unwrap();
         let err = bundle
             .api_dast
             .scan(
@@ -533,7 +554,11 @@ mod tests {
 
     #[tokio::test]
     async fn list_with_empty_tenant_is_invalid() {
-        let bundle = build(allow_all()).unwrap();
+        let bundle = build(
+            allow_all(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
+        .unwrap();
         let err = bundle.api_dast.list("", 10).await.unwrap_err();
         assert!(matches!(err, ApiDastPortError::Invalid(_)));
     }

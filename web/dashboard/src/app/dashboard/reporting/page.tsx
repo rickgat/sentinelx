@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 
-import { apiGet, ApiError } from "@/lib/api-client";
+import { apiGet, apiGetAll, ApiError } from "@/lib/api-client";
 import { getAccessToken } from "@/lib/server-fetch";
 import { auth } from "@/lib/auth";
 
@@ -34,6 +34,14 @@ async function fetchModule(path: string, token: string): Promise<FetchResult> {
   } catch (err) {
     const status = err instanceof ApiError ? err.status : 0;
     return { ok: false, status, data: null };
+  }
+}
+
+async function fetchFindings(token: string): Promise<FetchResult> {
+  try {
+    return { ok: true, status: 200, data: { items: await apiGetAll<unknown>("/v1/findings", token) } };
+  } catch (err) {
+    return { ok: false, status: err instanceof ApiError ? err.status : 0, data: null };
   }
 }
 
@@ -120,7 +128,7 @@ export default async function ComprehensiveReportPage(): Promise<React.JSX.Eleme
     ...frameworks
   ] = await Promise.all([
     fetchModule("/v1/tenants/me", token),
-    fetchModule("/v1/findings?limit=500", token),
+    fetchFindings(token),
     fetchModule("/v1/engagements?limit=200", token),
     fetchModule("/v1/pentest/runs", token),
     fetchModule("/v1/ai-audit/assets", token),

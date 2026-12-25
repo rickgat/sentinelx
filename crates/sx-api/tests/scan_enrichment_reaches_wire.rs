@@ -115,6 +115,7 @@ impl HttpHeaderScannerPort for StubEnrichedScanner {
 
     async fn list(
         &self,
+        _tenant_id: &str,
         _engagement_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ScanRecord>, Phase3PortError> {

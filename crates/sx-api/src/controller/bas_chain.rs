@@ -70,7 +70,7 @@ pub async fn start_run(
     if requires_two_person_rule(&req.mode) {
         let present = state
             .approvals
-            .count_distinct_approvers(&req.engagement_id, &chain_id)
+            .count_distinct_approvers(&user.claims.tenant_id, &req.engagement_id, &chain_id)
             .await
             .map_err(map_phase3)?;
         if present < TWO_PERSON_RULE_MIN {
@@ -150,11 +150,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

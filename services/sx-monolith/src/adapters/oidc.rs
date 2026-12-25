@@ -29,10 +29,28 @@ use sx_iam::service::{JwksOidcVerifier, OidcVerifierConfig, SystemClock};
 use sx_iam::IamError;
 
 use crate::adapters::iam::MonolithUserRepo;
+use crate::adapters::logout::{SessionRecord, SessionRegistry};
 
 /// Concrete use case type the enabled adapter holds.
 type SharedExchange =
     ExchangeOidcUseCase<JwksOidcVerifier, MonolithUserRepo, JwtIssuer<SystemClock>, SystemClock>;
+
+/// The verifier for the configured `IdP`, or `None` when OIDC is disabled.
+/// Shared by the exchange and the back-channel logout receiver so both trust
+/// the same keys.
+pub(crate) fn verifier(cfg: &OidcConfig, http: reqwest::Client) -> Option<Arc<JwksOidcVerifier>> {
+    cfg.enabled.then(|| {
+        Arc::new(JwksOidcVerifier::new(
+            OidcVerifierConfig {
+                issuer: cfg.issuer.clone(),
+                audience: cfg.audience.clone(),
+                jwks_url: cfg.jwks_url.clone(),
+                cache_ttl: Duration::from_secs(cfg.jwks_cache_secs),
+            },
+            http,
+        ))
+    })
+}
 
 /// Build the OIDC exchange port from the loader config + IAM bundle's
 /// shared dependencies.
@@ -43,20 +61,13 @@ pub(crate) fn build(
     cfg: &OidcConfig,
     users: Arc<MonolithUserRepo>,
     issue: Arc<sx_iam::controller::IssueTokenUseCase<JwtIssuer<SystemClock>, SystemClock>>,
-    http: reqwest::Client,
+    verifier: Option<Arc<JwksOidcVerifier>>,
+    sessions: Arc<SessionRegistry>,
 ) -> Arc<dyn OidcExchangePort> {
-    if !cfg.enabled {
+    let Some(verifier) = verifier else {
         tracing::debug!(target: "adapters.oidc", "oidc disabled; installing stub adapter");
         return Arc::new(DisabledOidcAdapter);
-    }
-
-    let verifier_cfg = OidcVerifierConfig {
-        issuer: cfg.issuer.clone(),
-        audience: cfg.audience.clone(),
-        jwks_url: cfg.jwks_url.clone(),
-        cache_ttl: Duration::from_secs(cfg.jwks_cache_secs),
     };
-    let verifier = Arc::new(JwksOidcVerifier::new(verifier_cfg, http));
 
     let exchange_cfg = ExchangeOidcConfig {
         jit_provision: cfg.jit_provision,
@@ -75,7 +86,10 @@ pub(crate) fn build(
         "oidc enabled; installed JWKS verifier"
     );
 
-    Arc::new(EnabledOidcAdapter { uc: Arc::new(uc) })
+    Arc::new(EnabledOidcAdapter {
+        uc: Arc::new(uc),
+        sessions,
+    })
 }
 
 /// Stub adapter installed when `oidc.enabled = false`. Every exchange
@@ -95,13 +109,17 @@ impl OidcExchangePort for DisabledOidcAdapter {
 /// Production adapter installed when `oidc.enabled = true`.
 struct EnabledOidcAdapter {
     uc: Arc<SharedExchange>,
+    sessions: Arc<SessionRegistry>,
 }
 
 #[async_trait]
 impl OidcExchangePort for EnabledOidcAdapter {
     async fn exchange(&self, req: OidcExchangeRequest) -> Result<TokenView, Phase3PortError> {
         match self.uc.execute(&req.id_token).await {
-            Ok(out) => Ok(token_to_view(&out)),
+            Ok(out) => {
+                register_session(&self.sessions, &req.id_token, &out);
+                Ok(token_to_view(&out))
+            }
             Err(IamError::InvalidCredentials) => {
                 Err(Phase3PortError::Forbidden("oidc verify failed".into()))
             }
@@ -110,6 +128,41 @@ impl OidcExchangePort for EnabledOidcAdapter {
             Err(other) => Err(Phase3PortError::Internal(other.to_string())),
         }
     }
+}
+
+/// Remember which `IdP` session this SX session came from, so a logout
+/// started at the `IdP` can end it.
+fn register_session(sessions: &SessionRegistry, id_token: &str, out: &ExchangeOidcOutput) {
+    // Both tokens were just verified / minted; only their payloads are read.
+    let claim = |claims: &serde_json::Value, name: &str| {
+        claims
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let access = jwt_payload(out.token.access.expose_secret());
+    let Some(sid) = access.as_ref().and_then(|c| claim(c, "sid")) else {
+        tracing::warn!(target: "adapters.oidc", "minted token carries no sid; IdP logout unavailable");
+        return;
+    };
+    let idp = jwt_payload(id_token).unwrap_or_default();
+    sessions.upsert(
+        &sid,
+        SessionRecord {
+            tenant_id: out.user.tenant_id.to_string(),
+            id_token: id_token.to_owned(),
+            oidc_sid: claim(&idp, "sid"),
+            oidc_sub: claim(&idp, "sub"),
+            saml_session_index: None,
+        },
+    );
+}
+
+fn jwt_payload(token: &str) -> Option<serde_json::Value> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    let bytes = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn token_to_view(out: &ExchangeOidcOutput) -> TokenView {
@@ -168,7 +221,10 @@ mod tests {
             &disabled_cfg(),
             Arc::clone(&users),
             dummy_issuer(),
-            reqwest::Client::new(),
+            verifier(&disabled_cfg(), reqwest::Client::new()),
+            Arc::new(SessionRegistry::new(Arc::new(
+                crate::adapters::session_revoker::InMemorySessionRevoker::default(),
+            ))),
         );
         let err = port
             .exchange(OidcExchangeRequest {

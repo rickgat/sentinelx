@@ -12,10 +12,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use sx_api::listing::{find_findings, FindingFilter};
 use sx_api::port::{
-    BasRunPort, ComplianceFrameworkPort, EngagementServicePort, FindingRepositoryPort,
-    GraphAttackPathsPort, MlTriagePredictPort, Phase3PortError, RemediationAdvisoriesPort,
-    ReportDiffPort, ReportRenderPort, TenantRepositoryPort,
+    AssetRepositoryPort, BasRunPort, ComplianceFrameworkPort, EngagementServicePort,
+    FindingRepositoryPort, GraphAttackPathsPort, MlTriagePredictPort, Phase3PortError,
+    RemediationAdvisoriesPort, ReportDiffPort, ReportRenderPort, TenantRepositoryPort,
 };
 use sx_api::view::bas_view::{BasRunRequestView, BasRunResponseView};
 use sx_api::view::compliance_view::{
@@ -93,6 +94,7 @@ pub(crate) fn build(
     remediation_bundle: RemediationBundle,
     compliance_bundle: ComplianceBundle,
     findings: Arc<dyn FindingRepositoryPort>,
+    assets: Arc<dyn AssetRepositoryPort>,
     tenants: Arc<dyn TenantRepositoryPort>,
     engagements: Arc<dyn EngagementServicePort>,
     branding: Arc<dyn crate::adapters::branding::BrandingStore>,
@@ -100,12 +102,14 @@ pub(crate) fn build(
     let report_diff = Arc::new(ReportDiffAdapter::new(
         Arc::clone(&report_bundle.render_use_case),
         Arc::clone(&findings),
+        Arc::clone(&assets),
         Arc::clone(&tenants),
         Arc::clone(&engagements),
     ));
     Phase3Adapters {
         bas: Arc::new(BasAdapter {
             run_uc: Arc::clone(&bas_bundle.run_use_case),
+            guard: Arc::clone(&bas_bundle.guard),
         }),
         graph: Arc::new(GraphAdapter {
             find_paths_uc: Arc::clone(&graph_bundle.find_paths_use_case),
@@ -119,6 +123,7 @@ pub(crate) fn build(
         report: Arc::new(ReportAdapter {
             render_uc: Arc::clone(&report_bundle.render_use_case),
             findings,
+            assets,
             tenants,
             branding,
         }),
@@ -147,30 +152,53 @@ pub(crate) fn build(
 /// the four-gate safety pipeline.
 struct BasAdapter {
     run_uc: Arc<RunSimulationUseCase>,
+    guard: Arc<super::bas::EngagementGuard>,
 }
 
 #[async_trait]
 impl BasRunPort for BasAdapter {
-    async fn run(&self, req: BasRunRequestView) -> Result<BasRunResponseView, Phase3PortError> {
+    async fn run(
+        &self,
+        tenant_id: &str,
+        req: BasRunRequestView,
+    ) -> Result<BasRunResponseView, Phase3PortError> {
         let mode = AttackMode::from_str(&req.mode).map_err(map_bas_error)?;
+        let (tenant_id, engagement_id) = match &req.engagement_id {
+            Some(id) => self.guard.authorize(tenant_id, id, mode).await?,
+            None if mode == AttackMode::Theoretical => (
+                TenantId::from_str(tenant_id)
+                    .map_err(|e| Phase3PortError::Invalid(format!("tenant_id: {e}")))?,
+                EngagementId::new(),
+            ),
+            None => {
+                return Err(Phase3PortError::Invalid(
+                    "engagement_id is required for this mode".to_owned(),
+                ))
+            }
+        };
         let now = OffsetDateTime::now_utc();
         let sim_req = SimulationRequest {
-            tenant_id: TenantId::new(),
-            engagement_id: EngagementId::new(),
+            tenant_id,
+            engagement_id,
             technique_id: req.technique_id,
             mode,
             change_window: None,
             roe: None,
+            // The controller enforces the two-person rule from the ledger.
             approvals: Vec::<Approval>::new(),
             now,
             deadline: now + Duration::seconds(BAS_DEFAULT_DEADLINE_SECS),
         };
-        let outcome = self.run_uc.execute(sim_req).await.map_err(map_bas_error)?;
-        Ok(translate_outcome(&outcome))
+        let (outcome, evidence_count) = self
+            .run_uc
+            .execute_counted(sim_req)
+            .await
+            .map_err(map_bas_error)?;
+        Ok(translate_outcome(&outcome, evidence_count))
     }
 }
 
-fn translate_outcome(outcome: &SimulationOutcome) -> BasRunResponseView {
+fn translate_outcome(outcome: &SimulationOutcome, evidence_count: u32) -> BasRunResponseView {
     let id = uuid::Uuid::now_v7().to_string();
     let label = match outcome {
         SimulationOutcome::Simulated { .. } => "simulated",
@@ -180,7 +208,7 @@ fn translate_outcome(outcome: &SimulationOutcome) -> BasRunResponseView {
     BasRunResponseView {
         simulation_id: id,
         outcome: label.to_owned(),
-        evidence_count: 0,
+        evidence_count,
     }
 }
 
@@ -318,12 +346,16 @@ fn map_graph_error(err: GraphError) -> Phase3PortError {
 // Report adapter
 // ---------------------------------------------------------------------------
 
+/// Upper bound on the findings one report lists.
+const REPORT_MAX_FINDINGS: u32 = 10_000;
+
 /// Adapter over [`sx_report::controller::RenderReportUseCase`] — hydrates a
 /// `ReportContext` from the same repository ports the HTTP layer uses and
 /// dispatches to the registered format renderer.
 struct ReportAdapter {
     render_uc: Arc<sx_report::controller::RenderReportUseCase>,
     findings: Arc<dyn FindingRepositoryPort>,
+    assets: Arc<dyn AssetRepositoryPort>,
     tenants: Arc<dyn TenantRepositoryPort>,
     /// P2-002 — shared per-tenant branding store (MSSP white-label).
     branding: Arc<dyn crate::adapters::branding::BrandingStore>,
@@ -350,11 +382,16 @@ impl ReportRenderPort for ReportAdapter {
             .get(&req.tenant_id)
             .await
             .map_err(map_engagement_error)?;
-        let finding_views = self
-            .findings
-            .list(&req.tenant_id, 0, 200)
-            .await
-            .map_err(map_engagement_error)?;
+        let finding_views = find_findings(
+            self.findings.as_ref(),
+            self.assets.as_ref(),
+            &req.tenant_id,
+            &FindingFilter::engagement(&req.engagement_id),
+            0,
+            REPORT_MAX_FINDINGS,
+        )
+        .await
+        .map_err(map_engagement_error)?;
 
         let report_findings = finding_views
             .into_iter()
@@ -392,22 +429,12 @@ impl ReportRenderPort for ReportAdapter {
             .map_err(map_report_error)?;
 
         let byte_count = artifact.bytes.len();
-        let inline_payload = match format {
-            sx_report::port::ReportFormat::Sarif
-            | sx_report::port::ReportFormat::Stix
-            | sx_report::port::ReportFormat::Csv => Some(BASE64.encode(&artifact.bytes)),
-            // PDF payloads are too large to embed in the JSON envelope —
-            // callers fetch them through a follow-up download endpoint.
-            sx_report::port::ReportFormat::ExecutivePdf
-            | sx_report::port::ReportFormat::TechnicalPdf
-            | sx_report::port::ReportFormat::DiffPdf => None,
-        };
 
         Ok(ReportRenderResponseView {
             filename: artifact.filename,
             mime_type: artifact.mime_type.to_owned(),
             byte_count,
-            inline_payload,
+            inline_payload: Some(BASE64.encode(&artifact.bytes)),
         })
     }
 }
@@ -480,6 +507,7 @@ fn map_report_error(err: sx_report::error::ReportError) -> Phase3PortError {
 struct ReportDiffAdapter {
     render_uc: Arc<sx_report::controller::RenderReportUseCase>,
     findings: Arc<dyn FindingRepositoryPort>,
+    assets: Arc<dyn AssetRepositoryPort>,
     tenants: Arc<dyn TenantRepositoryPort>,
     engagements: Arc<dyn EngagementServicePort>,
 }
@@ -488,21 +516,19 @@ impl ReportDiffAdapter {
     fn new(
         render_uc: Arc<sx_report::controller::RenderReportUseCase>,
         findings: Arc<dyn FindingRepositoryPort>,
+        assets: Arc<dyn AssetRepositoryPort>,
         tenants: Arc<dyn TenantRepositoryPort>,
         engagements: Arc<dyn EngagementServicePort>,
     ) -> Self {
         Self {
             render_uc,
             findings,
+            assets,
             tenants,
             engagements,
         }
     }
 }
-
-/// Page size when fanning the [`FindingRepositoryPort::list`] call for
-/// the diff snapshot.
-const DIFF_SNAPSHOT_PAGE_SIZE: u32 = 500;
 
 /// Defence-in-depth cap on the total number of findings the diff engine
 /// will pull from the repository before bailing. Matches
@@ -515,6 +541,7 @@ const DIFF_MAX_SCANNED: usize = sx_report::diff::MAX_FINDINGS_SCANNED;
 struct FindingsSnapshotAdapter {
     tenant_id: String,
     findings: Arc<dyn FindingRepositoryPort>,
+    assets: Arc<dyn AssetRepositoryPort>,
 }
 
 #[async_trait]
@@ -522,36 +549,27 @@ impl sx_report::diff::FindingsSnapshotPort for FindingsSnapshotAdapter {
     async fn snapshot(
         &self,
         _tenant_id: &TenantId,
-        _engagement_id: Option<&EngagementId>,
+        engagement_id: Option<&EngagementId>,
     ) -> Result<Vec<sx_report::diff::FindingSnapshot>, sx_report::ReportError> {
-        let mut out: Vec<sx_report::diff::FindingSnapshot> = Vec::new();
-        let mut offset: u64 = 0;
-        loop {
-            let page = self
-                .findings
-                .list(&self.tenant_id, offset, DIFF_SNAPSHOT_PAGE_SIZE)
-                .await
-                .map_err(|e| sx_report::ReportError::internal(format!("finding list: {e:?}")))?;
-            if page.is_empty() {
-                break;
-            }
-            for view in &page {
-                if out.len() >= DIFF_MAX_SCANNED {
-                    return Err(sx_report::ReportError::internal(format!(
-                        "diff scan exceeded {DIFF_MAX_SCANNED} rows"
-                    )));
-                }
-                if let Some(s) = view_to_snapshot(view) {
-                    out.push(s);
-                }
-            }
-            let advanced = u32::try_from(page.len()).unwrap_or(DIFF_SNAPSHOT_PAGE_SIZE);
-            if advanced < DIFF_SNAPSHOT_PAGE_SIZE {
-                break;
-            }
-            offset = offset.saturating_add(u64::from(advanced));
+        let filter = engagement_id.map_or_else(FindingFilter::default, |id| {
+            FindingFilter::engagement(id.to_string())
+        });
+        let views = find_findings(
+            self.findings.as_ref(),
+            self.assets.as_ref(),
+            &self.tenant_id,
+            &filter,
+            0,
+            u32::try_from(DIFF_MAX_SCANNED + 1).unwrap_or(u32::MAX),
+        )
+        .await
+        .map_err(|e| sx_report::ReportError::internal(format!("finding list: {e:?}")))?;
+        if views.len() > DIFF_MAX_SCANNED {
+            return Err(sx_report::ReportError::internal(format!(
+                "diff scan exceeded {DIFF_MAX_SCANNED} rows"
+            )));
         }
-        Ok(out)
+        Ok(views.iter().filter_map(view_to_snapshot).collect())
     }
 }
 
@@ -639,6 +657,7 @@ impl ReportDiffPort for ReportDiffAdapter {
                 Arc::new(FindingsSnapshotAdapter {
                     tenant_id: req.tenant_id.clone(),
                     findings: Arc::clone(&self.findings),
+                    assets: Arc::clone(&self.assets),
                 }),
                 Arc::new(EngagementExistsAdapter {
                     engagements: Arc::clone(&self.engagements),
@@ -679,9 +698,7 @@ impl ReportDiffPort for ReportDiffAdapter {
                 filename: artifact.filename,
                 mime_type: artifact.mime_type.to_owned(),
                 byte_count: artifact.bytes.len(),
-                // PDF payload is intentionally not inlined — callers fetch
-                // the artifact through the follow-up download endpoint.
-                inline_payload: None,
+                inline_payload: Some(BASE64.encode(&artifact.bytes)),
             })
         } else {
             None
@@ -954,6 +971,8 @@ fn map_ml_error(err: MlError) -> Phase3PortError {
 mod tests {
     use super::*;
 
+    const REPORT_ENGAGEMENT: &str = "0190a5d2-7f00-7000-8000-00000000e001";
+
     use std::collections::HashSet;
 
     use secrecy::SecretString;
@@ -977,7 +996,12 @@ mod tests {
         let gate = KillSwitchGate::new(port);
         let pipeline = Arc::new(SafetyPipeline::new(gate));
         let uc = Arc::new(RunSimulationUseCase::new(Arc::new(registry), pipeline));
-        BasAdapter { run_uc: uc }
+        BasAdapter {
+            run_uc: uc,
+            guard: Arc::new(crate::adapters::bas::EngagementGuard::new(Arc::new(
+                crate::adapters::engagement::InMemoryEngagementRepository::default(),
+            ))),
+        }
     }
 
     fn build_ml_adapter() -> MlAdapter {
@@ -994,13 +1018,16 @@ mod tests {
     async fn bas_adapter_returns_simulation_id() {
         let adapter = build_bas_adapter_with_empty_registry();
         let err = adapter
-            .run(BasRunRequestView {
-                engagement_id: None,
-                technique_id: "unknown_technique_v1".into(),
-                target: "asset-1".into(),
-                mode: "theoretical".into(),
-                dry_run: None,
-            })
+            .run(
+                &TenantId::new().to_string(),
+                BasRunRequestView {
+                    engagement_id: None,
+                    technique_id: "unknown_technique_v1".into(),
+                    target: "asset-1".into(),
+                    mode: "theoretical".into(),
+                    dry_run: None,
+                },
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, Phase3PortError::NotFound));
@@ -1010,13 +1037,16 @@ mod tests {
     async fn bas_adapter_rejects_unknown_mode() {
         let adapter = build_bas_adapter_with_empty_registry();
         let err = adapter
-            .run(BasRunRequestView {
-                engagement_id: None,
-                technique_id: "T1003".into(),
-                target: "asset-1".into(),
-                mode: "yolo".into(),
-                dry_run: None,
-            })
+            .run(
+                &TenantId::new().to_string(),
+                BasRunRequestView {
+                    engagement_id: None,
+                    technique_id: "T1003".into(),
+                    target: "asset-1".into(),
+                    mode: "yolo".into(),
+                    dry_run: None,
+                },
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, Phase3PortError::Invalid(_)));
@@ -1257,7 +1287,7 @@ mod tests {
                 cve_id: None,
                 first_seen: "2026-05-29T00:00:00Z".into(),
                 last_seen: "2026-05-29T00:00:00Z".into(),
-                metadata: None,
+                metadata: Some(serde_json::json!({ "engagement_id": REPORT_ENGAGEMENT })),
             }])
         }
 
@@ -1325,15 +1355,15 @@ mod tests {
         let adapter = ReportAdapter {
             render_uc,
             findings: Arc::new(StubFindings),
+            assets: Arc::new(crate::adapters::repository::InMemoryAssets::default()),
             tenants: Arc::new(StubTenants),
             branding: Arc::new(crate::adapters::branding::InMemoryBrandingStore::default()),
         };
         let tenant_uuid = TenantId::new();
-        let engagement_uuid = EngagementId::new();
         let resp = adapter
             .render(ReportRenderRequestView {
                 tenant_id: tenant_uuid.to_string(),
-                engagement_id: engagement_uuid.to_string(),
+                engagement_id: REPORT_ENGAGEMENT.to_owned(),
                 format: "csv".into(),
             })
             .await

@@ -38,6 +38,10 @@ use crate::model::scope_target::ScopeTarget;
 use crate::service::clock::Clock;
 use crate::service::denylist::DenylistChecker;
 
+/// Reason carried by a [`ScopeDecision`] denied only because the target is
+/// not covered by the engagement scope (the last check in the chain).
+pub const OUT_OF_SCOPE_REASON: &str = "target not in engagement scope";
+
 /// Pure-logic validator that bundles the denylist, clock, and approval policy.
 #[derive(Debug, Clone)]
 pub struct ScopeValidator {
@@ -183,7 +187,7 @@ impl ScopeValidator {
                 "scan request denied: target not in engagement scope",
             );
             return ScopeDecision::deny(
-                "target not in engagement scope",
+                OUT_OF_SCOPE_REASON,
                 engagement.window,
                 engagement.max_intensity,
             );

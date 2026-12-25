@@ -12,7 +12,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use sx_iam::domain::Permission;
 
-use crate::controller::map_phase3;
+use crate::controller::{map_phase3, require_tenant};
 use crate::error::ApiError;
 use crate::extractor::json::ValidatedJson;
 use crate::middleware::auth::AuthenticatedUser;
@@ -34,6 +34,7 @@ pub async fn propose_pr(
     ValidatedJson(req): ValidatedJson<ProposePrRequestView>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_permission(&user, "autonomy:run")?;
+    require_tenant(&user, &req.tenant_id)?;
     let input = ProposePrInput {
         tenant_id: req.tenant_id,
         finding_id: req.finding_id,
@@ -67,6 +68,7 @@ pub async fn submit_threat(
     ValidatedJson(req): ValidatedJson<SubmitThreatRequestView>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_permission(&user, "autonomy:run")?;
+    require_tenant(&user, &req.tenant_id)?;
     let input = SubmitThreatInput {
         tenant_id: req.tenant_id,
         consented_at: req.consented_at,
@@ -101,6 +103,7 @@ pub async fn schedule_validation(
     ValidatedJson(req): ValidatedJson<ScheduleValidationRequestView>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_permission(&user, "autonomy:run")?;
+    require_tenant(&user, &req.tenant_id)?;
     let input = ScheduleValidationInput {
         tenant_id: req.tenant_id,
         engagement_id: req.engagement_id,
@@ -127,7 +130,7 @@ pub async fn cancel_validation(
     let id = AutonomyEngineId(engine_id);
     state
         .schedule_validation
-        .cancel(&id)
+        .cancel(&user.claims.tenant_id, &id)
         .await
         .map_err(map_phase3)?;
     Ok(StatusCode::NO_CONTENT)
@@ -138,11 +141,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

@@ -237,6 +237,18 @@ mod tests {
     /// when the env var is unset so the test logs a skip instead of
     /// panicking — the same shape every other live-DB test in this
     /// crate uses.
+    /// Rules reference their tenant, so it has to exist.
+    async fn seed_tenant(repo: &PgSocRuleRepository) -> TenantId {
+        let tenant = TenantId::new();
+        sqlx::query("INSERT INTO tenants (id, name, slug, tier) VALUES ($1, 'soc', $2, 'starter')")
+            .bind(tenant.as_uuid())
+            .bind(format!("soc-{tenant}"))
+            .execute(&repo.pool)
+            .await
+            .expect("seed tenant");
+        tenant
+    }
+
     async fn maybe_repo() -> Option<PgSocRuleRepository> {
         // Reading `TEST_DATABASE_URL` directly from the process env is
         // the project-wide test convention for live-DB fixtures and is
@@ -336,12 +348,7 @@ mod tests {
         let Some(repo) = maybe_repo().await else {
             return;
         };
-        // Tenant id must already exist in `tenants` for the FK to hold.
-        // The integration-smoke harness pre-seeds a known tenant — we
-        // mint a fresh UUID here and assume the harness has wired the
-        // FK to be deferrable or that the row exists. If not, the test
-        // fails fast with a clear message.
-        let tenant = TenantId::new();
+        let tenant = seed_tenant(&repo).await;
         let r = fixture_rule("R-LIVE-01", tenant);
 
         repo.upsert(tenant, r.clone()).await.expect("upsert");
@@ -377,8 +384,8 @@ mod tests {
         let Some(repo) = maybe_repo().await else {
             return;
         };
-        let tenant_a = TenantId::new();
-        let tenant_b = TenantId::new();
+        let tenant_a = seed_tenant(&repo).await;
+        let tenant_b = seed_tenant(&repo).await;
         let r = fixture_rule("R-RLS-01", tenant_a);
 
         repo.upsert(tenant_a, r.clone()).await.expect("upsert-a");

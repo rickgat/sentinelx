@@ -46,13 +46,16 @@ use sx_api::view::remediation_outcomes_view::{
 #[cfg(test)]
 use sx_remediation::service::outcomes::RemediationOutcome;
 use sx_remediation::service::outcomes::{
-    CloseInput, InMemoryRemediationOutcomesService, OpenInput, RegressionEvent, RemediationMethod,
-    RemediationMetrics, RemediationOutcomesService,
+    CloseInput, OpenInput, RegressionEvent, RemediationMethod, RemediationMetrics,
+    RemediationOutcomesService,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tracing::warn;
 use uuid::Uuid;
+
+use super::doc_store::DocStore;
+use super::durable::DocRemediationOutcomes;
 
 /// Default lookback window used by the read-side `metrics` call when
 /// the caller passes `window_days = 0`. The controller already clamps
@@ -83,9 +86,11 @@ impl std::fmt::Debug for RemediationOutcomesBundle {
 }
 
 /// Wire the bundle around the supplied inner finding repository.
-pub(crate) fn build(inner: Arc<dyn FindingRepositoryPort>) -> RemediationOutcomesBundle {
-    let service: Arc<dyn RemediationOutcomesService> =
-        Arc::new(InMemoryRemediationOutcomesService::new());
+pub(crate) fn build(
+    inner: Arc<dyn FindingRepositoryPort>,
+    docs: Arc<dyn DocStore>,
+) -> RemediationOutcomesBundle {
+    let service: Arc<dyn RemediationOutcomesService> = Arc::new(DocRemediationOutcomes::new(docs));
     let findings_observed: Arc<dyn FindingRepositoryPort> = Arc::new(ObservingFindingRepository {
         inner,
         service: Arc::clone(&service),
@@ -449,7 +454,10 @@ mod tests {
     async fn closing_a_finding_records_an_outcome() {
         let inner = Arc::new(StubFindings::default());
         inner.seed(open_view(FINDING, "Open SSH Port"));
-        let bundle = build(inner.clone());
+        let bundle = build(
+            inner.clone(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         // Transition open -> closed.
         bundle
             .findings_observed
@@ -470,7 +478,10 @@ mod tests {
         let mut view = open_view(FINDING, "Weak TLS");
         view.status = "closed".into();
         inner.seed(view);
-        let bundle = build(inner.clone());
+        let bundle = build(
+            inner.clone(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         bundle
             .findings_observed
             .update_status(TENANT, FINDING, "closed", None)
@@ -484,7 +495,10 @@ mod tests {
     async fn reopen_after_close_detects_regression() {
         let inner = Arc::new(StubFindings::default());
         inner.seed(open_view(FINDING, "Weak Cipher"));
-        let bundle = build(inner.clone());
+        let bundle = build(
+            inner.clone(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         // Close + reopen the SAME finding so the (asset, check_id) key
         // collides.
         bundle
@@ -509,7 +523,10 @@ mod tests {
     #[tokio::test]
     async fn metrics_default_window_when_zero_days() {
         let inner = Arc::new(StubFindings::default());
-        let bundle = build(inner);
+        let bundle = build(
+            inner,
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         let m = bundle.port.metrics(TENANT, 0).await.expect("metrics");
         // 30-day default in seconds.
         assert_eq!(m.window_seconds, 30 * 86_400);
@@ -518,7 +535,10 @@ mod tests {
     #[tokio::test]
     async fn malformed_tenant_id_is_invalid() {
         let inner = Arc::new(StubFindings::default());
-        let bundle = build(inner);
+        let bundle = build(
+            inner,
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         let err = bundle
             .port
             .metrics("not-a-uuid", 30)
@@ -532,7 +552,10 @@ mod tests {
         let inner = Arc::new(StubFindings::default());
         inner.seed(open_view(FINDING, "Weak Cipher"));
         inner.seed(open_view(FINDING2, "Open SSH Port"));
-        let bundle = build(inner.clone());
+        let bundle = build(
+            inner.clone(),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         bundle
             .findings_observed
             .update_status(TENANT, FINDING, "closed", None)

@@ -2,7 +2,7 @@
 //!
 //! `bas_approvals` rows back the two-person rule enforced at the HTTP
 //! boundary by `sx-api`. The repository is intentionally minimal: it
-//! exposes `record`, `list_by_engagement`, and `count_distinct_approvers`
+//! exposes `record`, `list`, and `count_distinct_approvers`
 //! and nothing else. Tenant isolation is enforced via Row-Level Security
 //! (see the migration), so every operation begins by setting
 //! `app.current_tenant_id` on the transaction context.
@@ -53,11 +53,12 @@ pub trait ApprovalRepository: Send + Sync {
     /// uniqueness constraint fires.
     async fn record(&self, row: NewApproval) -> Result<ApprovalRow, DomainError>;
 
-    /// List every approval bound to `engagement_id`, oldest-first.
-    async fn list_by_engagement(
+    /// List the tenant's approvals, oldest-first, optionally for a single
+    /// engagement.
+    async fn list(
         &self,
         tenant_id: TenantId,
-        engagement_id: EngagementId,
+        engagement_id: Option<EngagementId>,
     ) -> Result<Vec<ApprovalRow>, DomainError>;
 
     /// Count distinct approver emails recorded against
@@ -155,10 +156,10 @@ impl ApprovalRepository for PgApprovalRepository {
         Ok(row_to_approval(&inserted)?)
     }
 
-    async fn list_by_engagement(
+    async fn list(
         &self,
         tenant_id: TenantId,
-        engagement_id: EngagementId,
+        engagement_id: Option<EngagementId>,
     ) -> Result<Vec<ApprovalRow>, DomainError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         TenantContext::apply(&mut tx, tenant_id, self.stmt_timeout_ms).await?;
@@ -167,11 +168,11 @@ impl ApprovalRepository for PgApprovalRepository {
             "SELECT id, tenant_id, engagement_id, technique_id, approver_email, reason, \
                     recorded_at \
              FROM bas_approvals \
-             WHERE tenant_id = $1 AND engagement_id = $2 \
+             WHERE tenant_id = $1 AND ($2::uuid IS NULL OR engagement_id = $2) \
              ORDER BY recorded_at ASC, id ASC",
         )
         .bind(tenant_id.as_uuid())
-        .bind(engagement_id.as_uuid())
+        .bind(engagement_id.as_ref().map(EngagementId::as_uuid))
         .fetch_all(&mut *tx)
         .await
         .map_err(StorageError::from)?;

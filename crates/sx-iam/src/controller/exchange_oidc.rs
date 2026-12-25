@@ -26,9 +26,10 @@ use time::OffsetDateTime;
 
 use crate::controller::issue_token::IssueTokenInput;
 use crate::controller::IssueTokenUseCase;
-use crate::domain::{Permission, Role, RoleId, TenantId, User, UserId};
+use crate::domain::{Role, RoleId, TenantId, User, UserId};
 use crate::model::Token;
 use crate::port::UserRepository;
+use crate::service::builtin_role::builtin_role;
 use crate::service::{Clock, OidcVerifier, TokenIssuer};
 use crate::IamError;
 
@@ -64,42 +65,19 @@ pub struct ExchangeOidcConfig {
 impl ExchangeOidcConfig {
     /// Map a role name onto a concrete [`Role`] under the supplied tenant.
     ///
-    /// Mirrors the admin adapter's mapping; falls back to an empty
-    /// permission set for unknown names so JIT-provisioned users still
-    /// have a role record (auditable) even if it grants nothing.
+    /// Uses the built-in roles; an unknown name yields an auditable role that
+    /// grants nothing. `admin:users` is withheld: an account created by an
+    /// `IdP` login must not be able to create further accounts.
     fn role_for_name(name: &str, tenant: TenantId) -> Role {
-        let perms: Vec<Permission> = match name {
-            "admin" => Permission::parse("*:*").ok().into_iter().collect(),
-            "analyst" => [
-                "findings:read",
-                "findings:update",
-                "engagements:read",
-                "risk:calculate",
-                "reports:render",
-                "compliance:read",
-            ]
-            .iter()
-            .filter_map(|p| Permission::parse(p).ok())
-            .collect(),
-            "ops" => [
-                "assets:read",
-                "engagements:read",
-                "engagements:create",
-                "safety:trip",
-                "autonomy:run",
-                "cloud:inventory",
-            ]
-            .iter()
-            .filter_map(|p| Permission::parse(p).ok())
-            .collect(),
-            _ => Vec::new(),
-        };
-        Role {
+        let mut role = builtin_role(name, tenant).unwrap_or_else(|| Role {
             id: RoleId::new(),
             tenant_id: tenant,
             name: name.to_string(),
-            permissions: perms,
-        }
+            permissions: Vec::new(),
+        });
+        role.permissions
+            .retain(|p| !(p.resource() == "admin" && p.action() == "users"));
+        role
     }
 }
 
@@ -312,6 +290,7 @@ where
 mod tests {
     use super::*;
     use crate::config::{JwtAlgorithm, JwtConfig};
+    use crate::domain::Permission;
     use crate::service::clock::SystemClock;
     use crate::service::token_issuer::JwtIssuer;
     use crate::service::OidcClaims;

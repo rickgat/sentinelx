@@ -133,6 +133,7 @@ const MODULES: ReadonlyArray<NavModule> = [
     icon: Sword,
     description: "BAS, red team, graphs, blast radius, digital twin",
     items: [
+      { href: "/dashboard/operator", label: "AI Operator", icon: Bot, requiresPermission: "pentest:read" },
       { href: "/dashboard/pentest", label: "Pentest", icon: Bug, requiresPermission: "pentest:read" },
       { href: "/dashboard/bas", label: "BAS Runs", icon: Crosshair },
       { href: "/dashboard/bas/techniques", label: "Techniques", icon: Library },

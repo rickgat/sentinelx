@@ -17,23 +17,25 @@
 //! structured event carrying the prompt length and (on success) the reply
 //! length plus the model id. Bodies stay off the wire-log.
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::Json;
 use sx_iam::domain::Permission;
 use tracing::debug;
 
-use crate::controller::map_phase3;
+use crate::controller::{map_engagement, map_phase3};
 use crate::error::ApiError;
 use crate::extractor::json::ValidatedJson;
 use crate::middleware::auth::AuthenticatedUser;
+use crate::port::CopilotDataAccess;
 use crate::state::AppState;
 use crate::view::copilot_view::CopilotChatRequest;
 use crate::view::envelope::ApiResponse;
 
-/// `POST /v1/copilot/chat` — forward a single-turn prompt to the AI Copilot.
+/// `POST /v1/copilot/chat` — ask the AI Copilot a question.
 ///
-/// Requires the `copilot:use` permission.
+/// Requires the `copilot:use` permission. Findings and assets reach the
+/// answer only when the caller also holds `finding:read` / `asset:read`.
 pub async fn chat(
     State(state): State<AppState>,
     user: AuthenticatedUser,
@@ -48,9 +50,13 @@ pub async fn chat(
         "copilot chat request received",
     );
 
+    let access = CopilotDataAccess {
+        findings: require_permission(&user, "finding:read").is_ok(),
+        assets: require_permission(&user, "asset:read").is_ok(),
+    };
     let resp = state
         .copilot
-        .chat(&user.claims.tenant_id, &user.claims.sub, &req.prompt)
+        .chat(&user.claims.tenant_id, &user.claims.sub, &req, access)
         .await
         .map_err(map_phase3)?;
 
@@ -64,6 +70,31 @@ pub async fn chat(
     Ok(Json(ApiResponse::ok(resp)))
 }
 
+/// `POST /v1/findings/{id}/ai-analysis` — interpret one finding.
+///
+/// Requires both `finding:read` and `copilot:use`. The finding is loaded
+/// through the tenant-scoped repository, so another tenant's id is a 404 and
+/// callers cannot submit arbitrary text as a finding.
+pub async fn analyze_finding(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_permission(&user, "finding:read")?;
+    require_permission(&user, "copilot:use")?;
+    let finding = state
+        .findings
+        .get(&user.claims.tenant_id, &id)
+        .await
+        .map_err(map_engagement)?;
+    let analysis = state
+        .copilot
+        .analyze_finding(&user.claims.tenant_id, &user.claims.sub, &finding)
+        .await
+        .map_err(map_phase3)?;
+    Ok(Json(ApiResponse::ok(analysis)))
+}
+
 /// Enforce a single `resource:action` permission with wildcard support.
 ///
 /// Duplicated across controllers (rather than centralised in a helper
@@ -74,11 +105,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

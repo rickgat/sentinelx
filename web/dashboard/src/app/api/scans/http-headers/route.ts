@@ -17,7 +17,7 @@ interface ScanBody {
 
 interface ParsedBody {
   target: string;
-  engagement_id?: string;
+  engagement_id: string;
 }
 
 function parseBody(input: unknown): ParsedBody | null {
@@ -28,11 +28,10 @@ function parseBody(input: unknown): ParsedBody | null {
   if (typeof b.target !== "string" || b.target.trim().length === 0) {
     return null;
   }
-  const result: ParsedBody = { target: b.target.trim() };
-  if (typeof b.engagement_id === "string" && b.engagement_id.trim().length > 0) {
-    result.engagement_id = b.engagement_id.trim();
+  if (typeof b.engagement_id !== "string" || b.engagement_id.trim().length === 0) {
+    return null;
   }
-  return result;
+  return { target: b.target.trim(), engagement_id: b.engagement_id.trim() };
 }
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
@@ -57,7 +56,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const parsed = parseBody(raw);
   if (parsed === null) {
     return NextResponse.json(
-      { error: { code: "BAD_REQUEST", message: "target is required" } },
+      { error: { code: "BAD_REQUEST", message: "target and engagement_id are required" } },
       { status: 400 },
     );
   }

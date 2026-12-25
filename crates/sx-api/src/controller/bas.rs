@@ -18,7 +18,7 @@ use crate::controller::map_phase3;
 use crate::error::ApiError;
 use crate::extractor::json::ValidatedJson;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::port::Phase3PortError;
+use crate::port::{ApprovalActor, Phase3PortError};
 use crate::state::AppState;
 use crate::view::bas_view::{
     BasRunHistoryView, BasRunRequestView, ListApprovalsResponse, ListBasRunsResponse,
@@ -48,7 +48,7 @@ pub async fn run(
         })?;
         let present = state
             .approvals
-            .count_distinct_approvers(&engagement_id, &req.technique_id)
+            .count_distinct_approvers(&user.claims.tenant_id, &engagement_id, &req.technique_id)
             .await
             .map_err(map_phase3)?;
         if present < TWO_PERSON_RULE_MIN {
@@ -65,7 +65,7 @@ pub async fn run(
     let engagement_id = req.engagement_id.clone();
     let tenant_id = user.claims.tenant_id.clone();
 
-    let resp = state.bas.run(req).await.map_err(map_phase3)?;
+    let resp = state.bas.run(&tenant_id, req).await.map_err(map_phase3)?;
 
     // Best-effort: persist the run to history so `GET /v1/bas/runs` can
     // surface it across reloads. A storage failure is logged but never
@@ -125,14 +125,15 @@ pub async fn list_runs(
     let limit = q.limit.unwrap_or(50).clamp(1, 200) as usize;
     let items = state
         .bas_history
-        .list(q.engagement_id.as_deref(), limit)
+        .list(&user.claims.tenant_id, q.engagement_id.as_deref(), limit)
         .await
         .map_err(map_phase3)?;
     Ok(Json(ApiResponse::ok(ListBasRunsResponse { items })))
 }
 
-/// `POST /v1/bas/approvals` — operator records an approval row.
+/// `POST /v1/bas/approvals` — the caller approves a technique.
 ///
+/// The approver is the authenticated user; the body cannot name anyone else.
 /// Requires the `bas:approve` permission. Returns 409 Conflict when the
 /// same `(engagement, technique, approver)` row already exists.
 pub async fn record_approval(
@@ -143,7 +144,13 @@ pub async fn record_approval(
     require_permission(&user, "bas:approve")?;
     let resp = state
         .approvals
-        .record(req)
+        .record(
+            &ApprovalActor {
+                tenant_id: user.claims.tenant_id.clone(),
+                user_id: user.claims.sub.clone(),
+            },
+            req,
+        )
         .await
         .map_err(map_phase3_with_conflict)?;
 
@@ -166,8 +173,8 @@ pub async fn record_approval(
 /// Query string for `GET /v1/bas/approvals`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ListApprovalsQuery {
-    /// Engagement uuid to filter approvals by. Required.
-    pub engagement_id: String,
+    /// Engagement uuid to filter by; every engagement when omitted.
+    pub engagement_id: Option<String>,
 }
 
 /// `GET /v1/bas/approvals?engagement_id=...`
@@ -180,14 +187,17 @@ pub async fn list_approvals(
     Query(q): Query<ListApprovalsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_permission(&user, "bas:approve_list")?;
-    if uuid::Uuid::parse_str(&q.engagement_id).is_err() {
+    if q.engagement_id
+        .as_ref()
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+    {
         return Err(ApiError::BadRequest(
             "engagement_id must be a uuid".to_owned(),
         ));
     }
     let items = state
         .approvals
-        .list(&q.engagement_id)
+        .list(&user.claims.tenant_id, q.engagement_id.as_deref())
         .await
         .map_err(map_phase3)?;
     Ok(Json(ApiResponse::ok(ListApprovalsResponse { items })))
@@ -260,11 +270,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {
@@ -320,23 +326,29 @@ mod tests {
     impl ApprovalPort for StubApprovals {
         async fn record(
             &self,
+            actor: &ApprovalActor,
             req: RecordApprovalRequest,
         ) -> Result<ApprovalView, Phase3PortError> {
             Ok(ApprovalView {
                 engagement_id: req.engagement_id,
                 technique_id: req.technique_id,
-                approver_email: req.approver_email,
+                approver_email: actor.user_id.clone(),
                 reason: req.reason,
                 recorded_at: "1970-01-01T00:00:00Z".to_owned(),
             })
         }
 
-        async fn list(&self, _engagement_id: &str) -> Result<Vec<ApprovalView>, Phase3PortError> {
+        async fn list(
+            &self,
+            _tenant_id: &str,
+            _engagement_id: Option<&str>,
+        ) -> Result<Vec<ApprovalView>, Phase3PortError> {
             Ok(self.items.clone())
         }
 
         async fn count_distinct_approvers(
             &self,
+            _tenant_id: &str,
             _engagement_id: &str,
             _technique_id: &str,
         ) -> Result<u32, Phase3PortError> {
@@ -430,7 +442,7 @@ mod tests {
             ],
         });
         let got = port
-            .list("11111111-2222-3333-4444-555555555555")
+            .list("t", Some("11111111-2222-3333-4444-555555555555"))
             .await
             .unwrap();
         assert_eq!(got.len(), 2);
@@ -446,7 +458,10 @@ mod tests {
             count: 1,
             items: vec![],
         });
-        let count = port.count_distinct_approvers("eng", "T1003").await.unwrap();
+        let count = port
+            .count_distinct_approvers("t", "eng", "T1003")
+            .await
+            .unwrap();
         assert!(count < TWO_PERSON_RULE_MIN);
         let err = two_person_rule_violation(count);
         assert!(matches!(err, ApiError::Forbidden));
@@ -458,7 +473,10 @@ mod tests {
             count: 2,
             items: vec![],
         });
-        let count = port.count_distinct_approvers("eng", "T1003").await.unwrap();
+        let count = port
+            .count_distinct_approvers("t", "eng", "T1003")
+            .await
+            .unwrap();
         assert!(count >= TWO_PERSON_RULE_MIN);
     }
 

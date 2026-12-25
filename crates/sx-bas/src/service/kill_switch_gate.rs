@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use sx_core::value_object::ids::{EngagementId, TenantId};
 use tokio::sync::Notify;
 use tracing::warn;
 
@@ -32,11 +33,18 @@ use crate::error::BasError;
 /// adapter crates). Unit tests use [`NotifyKillSwitchPort`].
 #[async_trait]
 pub trait KillSwitchPort: Send + Sync + std::fmt::Debug {
-    /// Returns `true` when the switch is currently tripped.
-    async fn is_tripped(&self) -> Result<bool, BasError>;
+    /// Returns `true` when a switch covering this engagement (its own, its
+    /// tenant's, or the global one) is currently tripped.
+    async fn is_tripped(
+        &self,
+        tenant_id: TenantId,
+        engagement_id: EngagementId,
+    ) -> Result<bool, BasError>;
 
-    /// Returns a [`Notify`] handle that wakes when the switch trips.
-    fn signal(&self) -> Arc<Notify>;
+    /// Returns a [`Notify`] handle that wakes when a switch covering this
+    /// engagement trips. Trips that happen after this call must not be lost,
+    /// even if nobody is waiting on the handle yet.
+    fn signal(&self, tenant_id: TenantId, engagement_id: EngagementId) -> Arc<Notify>;
 }
 
 /// In-process kill-switch port backed by a single
@@ -81,11 +89,11 @@ impl Default for NotifyKillSwitchPort {
 
 #[async_trait]
 impl KillSwitchPort for NotifyKillSwitchPort {
-    async fn is_tripped(&self) -> Result<bool, BasError> {
+    async fn is_tripped(&self, _: TenantId, _: EngagementId) -> Result<bool, BasError> {
         Ok(self.tripped.load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    fn signal(&self) -> Arc<Notify> {
+    fn signal(&self, _: TenantId, _: EngagementId) -> Arc<Notify> {
         Arc::clone(&self.notify)
     }
 }
@@ -106,17 +114,22 @@ impl KillSwitchGate {
     /// Returns the underlying notify signal so the use case can race it
     /// against the technique future via `tokio::select!`.
     #[must_use]
-    pub fn signal(&self) -> Arc<Notify> {
-        self.port.signal()
+    pub fn signal(&self, tenant_id: TenantId, engagement_id: EngagementId) -> Arc<Notify> {
+        self.port.signal(tenant_id, engagement_id)
     }
 
     /// Evaluate the gate. Denies when the switch is currently tripped.
-    pub async fn evaluate(&self, engagement_id: &str, technique_id: &str) -> Result<(), BasError> {
-        if self.port.is_tripped().await? {
+    pub async fn evaluate(
+        &self,
+        tenant_id: TenantId,
+        engagement_id: EngagementId,
+        technique_id: &str,
+    ) -> Result<(), BasError> {
+        if self.port.is_tripped(tenant_id, engagement_id).await? {
             warn!(
                 target = "sx_bas::gate",
                 gate = "kill_switch",
-                engagement_id = engagement_id,
+                engagement_id = %engagement_id,
                 technique_id = technique_id,
                 reason = "kill switch is tripped",
                 "kill switch gate denied",
@@ -133,12 +146,16 @@ mod tests {
     use super::{KillSwitchGate, KillSwitchPort, NotifyKillSwitchPort};
     use crate::error::BasError;
     use std::sync::Arc;
+    use sx_core::value_object::ids::{EngagementId, TenantId};
 
     #[tokio::test]
     async fn kill_switch_gate_allows_when_untripped() {
         let port = Arc::new(NotifyKillSwitchPort::new()) as Arc<dyn KillSwitchPort>;
         let g = KillSwitchGate::new(port);
-        assert!(g.evaluate("e1", "t1").await.is_ok());
+        assert!(g
+            .evaluate(TenantId::new(), EngagementId::new(), "t1")
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -146,15 +163,18 @@ mod tests {
         let port_concrete = Arc::new(NotifyKillSwitchPort::new());
         port_concrete.trip();
         let g = KillSwitchGate::new(port_concrete.clone() as Arc<dyn KillSwitchPort>);
-        let err = g.evaluate("e1", "t1").await.unwrap_err();
+        let err = g
+            .evaluate(TenantId::new(), EngagementId::new(), "t1")
+            .await
+            .unwrap_err();
         assert!(matches!(err, BasError::KillSwitchTripped(_)));
     }
 
     #[tokio::test]
     async fn notify_is_shared_between_clones() {
         let port = Arc::new(NotifyKillSwitchPort::new());
-        let n1 = port.signal();
-        let n2 = port.signal();
+        let n1 = port.signal(TenantId::new(), EngagementId::new());
+        let n2 = port.signal(TenantId::new(), EngagementId::new());
         // Same notify object, exposed twice.
         assert!(Arc::ptr_eq(&n1, &n2));
     }

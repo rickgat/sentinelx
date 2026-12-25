@@ -29,11 +29,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sx_api::port::{
     EngagementPortError, EngagementServicePort, EngagementTransitionPort, KillSwitchPort,
-    KillSwitchTrigger,
+    KillSwitchState, KillSwitchTrigger,
 };
 use sx_api::view::engagement_view::{
-    CreateEngagementView, EngagementApprovalView, EngagementIntensityView, EngagementView,
-    UpdateEngagementView,
+    CreateEngagementView, DomainVerificationView, EngagementApprovalView, EngagementIntensityView,
+    EngagementView, UpdateEngagementView,
 };
 use sx_audit::prelude::{Actor, ActorKind, AuditAction, NewAuditEvent, RecordAuditEventUseCase};
 use sx_config::schema::engagement::EngagementConfig;
@@ -52,6 +52,9 @@ use sx_engagement::service::kill_switch::{
 use sx_engagement::view::CreateEngagementRequest;
 use sx_engagement::EngagementError;
 use time::OffsetDateTime;
+
+use super::doc_store::{DocStore, Docs};
+use super::domain_verification::DomainVerifier;
 
 /// Bundle of ready-to-plug-in engagement trait objects.
 pub(crate) struct EngagementBundle {
@@ -178,6 +181,37 @@ impl EngagementAudit {
         Self { recorder }
     }
 
+    async fn record_kill_switch(
+        &self,
+        tenant_id: TenantId,
+        t: &KillSwitchTrigger,
+        action: AuditAction,
+    ) {
+        tracing::info!(target: "audit.kill_switch", %tenant_id, actor = %t.actor, ?action, "kill switch");
+        let Some(recorder) = self.recorder.as_ref() else {
+            return;
+        };
+        let evt = NewAuditEvent {
+            tenant_id,
+            actor: Actor {
+                kind: ActorKind::User,
+                id: t.actor.clone(),
+                ip: None,
+                user_agent: None,
+            },
+            action,
+            resource_kind: "kill_switch".to_owned(),
+            resource_id: tenant_id.to_string(),
+            before: None,
+            after: Some(serde_json::json!({ "reason": t.reason })),
+            request_id: String::new(),
+            ts: None,
+        };
+        if let Err(err) = recorder.record(evt).await {
+            tracing::warn!(target: "audit.kill_switch", error = %err, "sx-audit append failed");
+        }
+    }
+
     async fn record(
         &self,
         e: &Engagement,
@@ -229,13 +263,16 @@ impl EngagementAudit {
 /// otherwise an in-process [`InMemoryKillSwitch`] is used.
 ///
 /// `gate` carries the operator-configured approval thresholds (see
-/// [`ActivationGate`]); `audit` receives approval-ledger events.
-pub(crate) fn build(
+/// [`ActivationGate`]); `audit` receives approval-ledger events; `ownership`
+/// decides whether the tenant controls the targets in scope.
+pub(crate) async fn build(
     external_kill_switch: Option<Arc<dyn KillSwitch>>,
     repo: Arc<dyn EngagementRepository>,
     gate: ActivationGate,
     audit: EngagementAudit,
-) -> EngagementBundle {
+    ownership: Arc<DomainVerifier>,
+    docs: Arc<dyn DocStore>,
+) -> anyhow::Result<EngagementBundle> {
     let clock = Arc::new(SystemClock);
     let create_uc = Arc::new(CreateEngagementUseCase::new(
         Arc::clone(&repo),
@@ -245,13 +282,23 @@ pub(crate) fn build(
         .unwrap_or_else(|| Arc::new(InMemoryKillSwitch::new()) as Arc<dyn KillSwitch>);
     let trigger_uc = Arc::new(TriggerKillSwitchUseCase::new(Arc::clone(&kill_switch)));
 
+    let switch = KillSwitchAdapter {
+        trigger: trigger_uc,
+        inner: Arc::clone(&kill_switch),
+        docs: Docs::new(docs, "kill_switch", 1),
+        audit: audit.clone(),
+        lock: tokio::sync::Mutex::new(()),
+    };
+    switch.restore().await?;
+
     let transitions: Arc<dyn EngagementTransitionPort> = Arc::new(EngagementTransitionAdapter {
         repo: Arc::clone(&repo),
         gate,
         audit: audit.clone(),
+        ownership,
     });
 
-    EngagementBundle {
+    Ok(EngagementBundle {
         service: Arc::new(EngagementAdapter {
             create_uc,
             repo: Arc::clone(&repo),
@@ -259,13 +306,10 @@ pub(crate) fn build(
             audit,
         }),
         transitions,
-        kill_switch: Arc::new(KillSwitchAdapter {
-            trigger: trigger_uc,
-            inner: Arc::clone(&kill_switch),
-        }),
+        kill_switch: Arc::new(switch),
         repo: Arc::clone(&repo),
         kill_switch_concrete: kill_switch,
-    }
+    })
 }
 
 // ----- EngagementServicePort impl ----------------------------------------
@@ -443,25 +487,121 @@ impl EngagementServicePort for EngagementAdapter {
 
 // ----- KillSwitchPort impl ------------------------------------------------
 
+const KILL_SWITCH_DOC: &str = "state";
+
 struct KillSwitchAdapter {
     trigger: Arc<TriggerKillSwitchUseCase>,
     inner: Arc<dyn KillSwitch>,
+    /// Durable state per tenant; the switch itself may live in memory.
+    docs: Docs<KillSwitchState>,
+    audit: EngagementAudit,
+    /// Orders concurrent trips and releases.
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl KillSwitchAdapter {
+    /// Re-engage the switches that were tripped before a restart.
+    async fn restore(&self) -> anyhow::Result<()> {
+        for tenant in self.docs.tenants().await? {
+            let saved = self.docs.get(&tenant, KILL_SWITCH_DOC).await?;
+            if saved.is_some_and(|s| s.tripped) {
+                let scope = KillSwitchScope::Tenant(TenantId::from_str(&tenant)?);
+                self.trigger.execute(scope, KillReason::Manual).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn load(&self, tenant: &str) -> Result<KillSwitchState, EngagementPortError> {
+        let saved = self.docs.get(tenant, KILL_SWITCH_DOC).await;
+        Ok(saved.map_err(doc_err)?.unwrap_or_default())
+    }
+
+    async fn save(&self, tenant: &str, state: &KillSwitchState) -> Result<(), EngagementPortError> {
+        let saved = self.docs.put(tenant, KILL_SWITCH_DOC, state).await;
+        saved.map_err(doc_err)
+    }
+}
+
+fn doc_err(e: impl std::fmt::Display) -> EngagementPortError {
+    EngagementPortError::Dependency(e.to_string())
+}
+
+fn kill_switch_tenant(raw: &str) -> Result<TenantId, EngagementPortError> {
+    TenantId::from_str(raw).map_err(|_| EngagementPortError::Invalid("tenant_id".into()))
 }
 
 #[async_trait]
 impl KillSwitchPort for KillSwitchAdapter {
-    async fn trip(&self, _trigger: KillSwitchTrigger) -> Result<(), EngagementPortError> {
+    async fn trip(&self, t: KillSwitchTrigger) -> Result<KillSwitchState, EngagementPortError> {
+        let tenant = kill_switch_tenant(&t.tenant_id)?;
+        let _guard = self.lock.lock().await;
+        // Stop the scans first: a failing store must not keep them running.
         self.trigger
-            .execute(KillSwitchScope::Global, KillReason::Manual)
+            .execute(KillSwitchScope::Tenant(tenant), KillReason::Manual)
             .await
-            .map_err(domain_err)
+            .map_err(domain_err)?;
+        let state = KillSwitchState {
+            tripped: true,
+            reason: Some(t.reason.clone()),
+            tripped_by: Some(t.actor.clone()),
+            tripped_at: OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok(),
+            release_requested_by: None,
+        };
+        let saved = self.save(&t.tenant_id, &state).await;
+        self.audit
+            .record_kill_switch(tenant, &t, AuditAction::KillSwitchTriggered)
+            .await;
+        saved.map(|()| state)
     }
 
-    async fn is_tripped(&self) -> Result<bool, EngagementPortError> {
-        self.inner
-            .is_tripped(KillSwitchScope::Global)
-            .await
-            .map_err(domain_err)
+    async fn release(&self, t: KillSwitchTrigger) -> Result<KillSwitchState, EngagementPortError> {
+        let tenant = kill_switch_tenant(&t.tenant_id)?;
+        let _guard = self.lock.lock().await;
+        let mut state = self.load(&t.tenant_id).await?;
+        if !state.tripped {
+            return Err(EngagementPortError::Conflict(
+                "the kill switch is not tripped".into(),
+            ));
+        }
+        match state.release_requested_by.as_deref() {
+            None => {
+                state.release_requested_by = Some(t.actor.clone());
+                self.save(&t.tenant_id, &state).await?;
+                self.audit
+                    .record_kill_switch(
+                        tenant,
+                        &t,
+                        AuditAction::Custom {
+                            code: "kill_switch_release_requested".into(),
+                        },
+                    )
+                    .await;
+                Ok(state)
+            }
+            Some(first) if first == t.actor => Err(EngagementPortError::Conflict(
+                "a second person must confirm the release".into(),
+            )),
+            Some(_) => {
+                // If clearing the switch fails, the trip is put back.
+                let released = KillSwitchState::default();
+                self.save(&t.tenant_id, &released).await?;
+                if let Err(e) = self.inner.reset(KillSwitchScope::Tenant(tenant)).await {
+                    self.save(&t.tenant_id, &state).await?;
+                    return Err(domain_err(e));
+                }
+                self.audit
+                    .record_kill_switch(tenant, &t, AuditAction::KillSwitchReleased)
+                    .await;
+                Ok(released)
+            }
+        }
+    }
+
+    async fn state(&self, tenant_id: &str) -> Result<KillSwitchState, EngagementPortError> {
+        self.load(tenant_id).await
     }
 }
 
@@ -481,6 +621,7 @@ struct EngagementTransitionAdapter {
     repo: Arc<dyn EngagementRepository>,
     gate: ActivationGate,
     audit: EngagementAudit,
+    ownership: Arc<DomainVerifier>,
 }
 
 impl EngagementTransitionAdapter {
@@ -504,6 +645,28 @@ impl EngagementTransitionAdapter {
         engagement
             .transition_to(target, now)
             .map_err(transition_err)?;
+        if target == EngagementStatus::Active {
+            // Both activate and resume pass here. DNS is slow, so re-read the
+            // aggregate afterwards rather than overwrite a concurrent abort
+            // or re-scope with the copy loaded above.
+            self.ownership
+                .ensure(tenant, &engagement.scope)
+                .await
+                .map_err(EngagementPortError::Conflict)?;
+            let mut fresh = self
+                .repo
+                .find_by_id(tenant, eid)
+                .await
+                .map_err(domain_err)?
+                .ok_or(EngagementPortError::NotFound)?;
+            if fresh.scope != engagement.scope || fresh.max_intensity != engagement.max_intensity {
+                return Err(EngagementPortError::Conflict(
+                    "engagement changed while its targets were being verified; retry".into(),
+                ));
+            }
+            fresh.transition_to(target, now).map_err(transition_err)?;
+            engagement = fresh;
+        }
         self.repo.update(&engagement).await.map_err(domain_err)?;
         Ok(to_view(&engagement, None, &self.gate))
     }
@@ -617,6 +780,21 @@ impl EngagementTransitionPort for EngagementTransitionAdapter {
     ) -> Result<EngagementView, EngagementPortError> {
         self.run_transition(tenant_id, engagement_id, EngagementStatus::Completed)
             .await
+    }
+
+    async fn domain_verification(
+        &self,
+        tenant_id: &str,
+        engagement_id: &str,
+    ) -> Result<DomainVerificationView, EngagementPortError> {
+        let tenant = parse_tenant(tenant_id)?;
+        let engagement = self
+            .repo
+            .find_by_id(tenant, parse_engagement_id(engagement_id)?)
+            .await
+            .map_err(domain_err)?
+            .ok_or(EngagementPortError::NotFound)?;
+        Ok(self.ownership.report(tenant, &engagement.scope).await)
     }
 
     async fn approve(
@@ -839,6 +1017,13 @@ fn parse_scope(scopes: &[String]) -> Result<Vec<ScopeTarget>, EngagementPortErro
     for s in scopes {
         let target = if let Ok(net) = s.parse::<ipnet::IpNet>() {
             ScopeTarget::Cidr(net)
+        } else if let Ok(ip) = s.trim().parse::<std::net::IpAddr>() {
+            // Kept apart from host names: an address stored as a domain
+            // matches no address target and escapes CIDR denylist entries.
+            match ip {
+                std::net::IpAddr::V4(v4) => ScopeTarget::IpV4(v4),
+                std::net::IpAddr::V6(v6) => ScopeTarget::IpV6(v6),
+            }
         } else if let Ok(url) = url::Url::parse(s) {
             ScopeTarget::Url(url)
         } else {
@@ -942,6 +1127,60 @@ mod tests {
     use super::*;
     use sx_engagement::model::window::TimeWindow;
 
+    async fn switch(docs: &Arc<dyn DocStore>) -> (KillSwitchAdapter, Arc<dyn KillSwitch>) {
+        let inner: Arc<dyn KillSwitch> = Arc::new(InMemoryKillSwitch::new());
+        let adapter = KillSwitchAdapter {
+            trigger: Arc::new(TriggerKillSwitchUseCase::new(Arc::clone(&inner))),
+            inner: Arc::clone(&inner),
+            docs: Docs::new(Arc::clone(docs), "kill_switch", 1),
+            audit: EngagementAudit::default(),
+            lock: tokio::sync::Mutex::new(()),
+        };
+        adapter.restore().await.unwrap();
+        (adapter, inner)
+    }
+
+    #[tokio::test]
+    async fn kill_switch_is_per_tenant_durable_and_released_by_two_people() {
+        let docs: Arc<dyn DocStore> = Arc::new(super::super::doc_store::MemoryDocStore::default());
+        let t = |actor: &str| KillSwitchTrigger {
+            tenant_id: fixed_tenant().to_string(),
+            actor: actor.into(),
+            reason: "incident".into(),
+        };
+        let mine = KillSwitchScope::Tenant(fixed_tenant());
+        let (first, inner) = switch(&docs).await;
+        assert!(first.release(t("alice")).await.is_err());
+        first.trip(t("alice")).await.unwrap();
+        assert!(inner.is_tripped(mine).await.unwrap());
+        let other = KillSwitchScope::Tenant(TenantId::new());
+        assert!(!inner.is_tripped(other).await.unwrap());
+
+        // A new process starts stopped.
+        let (again, inner) = switch(&docs).await;
+        assert!(inner.is_tripped(mine).await.unwrap());
+        let seen = again.state(&fixed_tenant().to_string()).await.unwrap();
+        assert_eq!(seen.reason.as_deref(), Some("incident"));
+
+        assert!(again.release(t("alice")).await.unwrap().tripped);
+        assert!(again.release(t("alice")).await.is_err());
+        assert!(inner.is_tripped(mine).await.unwrap());
+        assert!(!again.release(t("bob")).await.unwrap().tripped);
+        assert!(!inner.is_tripped(mine).await.unwrap());
+        let (_, inner) = switch(&docs).await;
+        assert!(!inner.is_tripped(mine).await.unwrap());
+    }
+
+    fn build_mem(
+        repo: Arc<dyn EngagementRepository>,
+        gate: ActivationGate,
+        audit: EngagementAudit,
+    ) -> EngagementBundle {
+        let docs = Arc::new(super::super::doc_store::MemoryDocStore::default());
+        let built = build(None, repo, gate, audit, no_ownership_check(), docs);
+        futures::executor::block_on(built).unwrap()
+    }
+
     fn fixed_tenant() -> TenantId {
         TenantId::from_uuid(uuid::Uuid::parse_str("01010101-0101-0101-0101-010101010101").unwrap())
     }
@@ -1012,6 +1251,43 @@ mod tests {
     /// Construct an [`EngagementTransitionAdapter`] backed by an in-memory
     /// repo containing a single engagement pinned to the given starting
     /// status.
+    fn no_ownership_check() -> Arc<DomainVerifier> {
+        use crate::adapters::domain_verification::tests::{verifier, Zone};
+        Arc::new(verifier(false, &Arc::new(Zone::default())))
+    }
+
+    #[tokio::test]
+    async fn activate_and_resume_require_proof_of_control() {
+        use crate::adapters::domain_verification::tests::{verifier, Zone};
+        for (status, resume) in [
+            (EngagementStatus::Draft, false),
+            (EngagementStatus::Paused, true),
+        ] {
+            let (mut adapter, tenant, id) = adapter_at(status);
+            let zone = Arc::new(Zone::default());
+            adapter.ownership = Arc::new(verifier(true, &zone));
+            let go = || async {
+                if resume {
+                    adapter.resume(&tenant, &id).await
+                } else {
+                    adapter.activate(&tenant, &id).await
+                }
+            };
+            assert!(matches!(
+                go().await.unwrap_err(),
+                EngagementPortError::Conflict(m) if m.contains("ownership not verified")
+            ));
+            let report = adapter.domain_verification(&tenant, &id).await.unwrap();
+            assert!(report.required && !report.satisfied);
+            for t in report.targets {
+                if let (Some(name), Some(value)) = (t.record_name, t.record_value) {
+                    zone.0.lock().unwrap().insert(name, value);
+                }
+            }
+            assert_eq!(go().await.unwrap().status, "active");
+        }
+    }
+
     fn adapter_at(status: EngagementStatus) -> (EngagementTransitionAdapter, String, String) {
         let repo = Arc::new(InMemoryEngagementRepository::default());
         let mut e = sample_engagement();
@@ -1023,6 +1299,7 @@ mod tests {
             repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
             gate: ActivationGate::default(),
             audit: EngagementAudit::default(),
+            ownership: no_ownership_check(),
         };
         (
             adapter,
@@ -1160,6 +1437,7 @@ mod tests {
             repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
             gate: ActivationGate::default(),
             audit: EngagementAudit::default(),
+            ownership: no_ownership_check(),
         };
         let tenant = fixed_tenant().to_string();
         let id = fixed_engagement_id().to_string();
@@ -1190,8 +1468,7 @@ mod tests {
         Arc<dyn EngagementRepository>,
     ) {
         let repo: Arc<dyn EngagementRepository> = Arc::new(InMemoryEngagementRepository::default());
-        let bundle = build(
-            None,
+        let bundle = build_mem(
             Arc::clone(&repo),
             ActivationGate::default(),
             EngagementAudit::default(),
@@ -1301,6 +1578,7 @@ mod tests {
                 repo: Arc::clone(&repo) as Arc<dyn EngagementRepository>,
                 gate: ActivationGate::default(),
                 audit: EngagementAudit::default(),
+                ownership: no_ownership_check(),
             },
             tenant,
             id,
@@ -1400,7 +1678,7 @@ mod tests {
         let repo: Arc<dyn EngagementRepository> = Arc::new(InMemoryEngagementRepository::default());
         let sink = crate::adapters::audit_query::build(None).sink;
         let recorder = Arc::new(RecordAuditEventUseCase::new(Arc::clone(&sink)));
-        let bundle = build(None, repo, gate, EngagementAudit::new(Some(recorder)));
+        let bundle = build_mem(repo, gate, EngagementAudit::new(Some(recorder)));
         Harness {
             bundle,
             sink,
@@ -1559,8 +1837,7 @@ mod tests {
         let mut e = sample_engagement();
         e.max_intensity = ScanIntensity::ActiveExploit;
         repo.seed_one(e);
-        let bundle = build(
-            None,
+        let bundle = build_mem(
             Arc::clone(&repo) as Arc<dyn EngagementRepository>,
             ActivationGate::default(),
             EngagementAudit::default(),
@@ -1731,6 +2008,7 @@ mod tests {
             kill_switch_channel: "sx:kill".into(),
             killswitch_watchdog_interval: std::time::Duration::from_secs(5),
             global_denylist: Vec::new(),
+            domain_verification: sx_config::schema::engagement::DomainVerificationConfig::default(),
         }
     }
 

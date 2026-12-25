@@ -16,7 +16,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use sx_iam::domain::Permission;
 
-use crate::controller::map_webhook_key_rotation;
+use crate::controller::{map_webhook_key_rotation, require_tenant};
 use crate::error::ApiError;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::AppState;
@@ -33,6 +33,8 @@ pub async fn rotate_webhook_key(
     if body.tenant_id.trim().is_empty() {
         return Err(ApiError::Unprocessable("tenant_id is required".into()));
     }
+
+    require_tenant(&user, &body.tenant_id)?;
 
     let actor = if user.claims.sub.is_empty() {
         None
@@ -53,11 +55,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

@@ -38,6 +38,7 @@ use crate::contracts::{ScanIntensity, ScopeTarget};
 use crate::error::DiscoveryError;
 use crate::model::observation::Observation;
 use crate::model::scan_result::ScanResult;
+use crate::service::rate_limiter::RATE_LIMIT_WAIT;
 use crate::service::scanner::{ScanContext, Scanner, ScannerCapabilities, ScannerId, TargetKind};
 
 /// Stable id used to register / look up this scanner.
@@ -145,7 +146,10 @@ impl Scanner for WebAppScanner {
         let scheme = url.scheme().to_owned();
         let url_string = url.to_string();
 
-        let _permit = ctx.rate_limiter.acquire(&target.canonical_key()).await?;
+        let _permit = ctx
+            .rate_limiter
+            .acquire_within(&target.canonical_key(), RATE_LIMIT_WAIT)
+            .await?;
 
         let started_at = OffsetDateTime::now_utc();
         tracing::info!(

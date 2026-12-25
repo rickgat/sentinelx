@@ -94,7 +94,7 @@ impl SafetyPipeline {
 
         // 4. Kill switch
         self.kill_switch
-            .evaluate(&engagement_id, technique_id)
+            .evaluate(req.tenant_id, req.engagement_id, technique_id)
             .await?;
 
         Ok(())

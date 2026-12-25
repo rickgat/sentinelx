@@ -82,11 +82,19 @@ mod tests {
     use super::*;
     use crate::grc::DrataConnector;
 
+    fn drata() -> DrataConnector {
+        DrataConnector::with_records_url(
+            reqwest::Client::new(),
+            reqwest::Url::parse("https://public-api.drata.com/").unwrap(),
+            "key".to_owned().into(),
+        )
+    }
+
     #[test]
     fn register_and_get_roundtrip() {
         let mut reg = GrcConnectorRegistry::new();
         assert!(reg.is_empty());
-        let drata: Arc<dyn GrcConnector> = Arc::new(DrataConnector::new());
+        let drata: Arc<dyn GrcConnector> = Arc::new(drata());
         let prev = reg.register(Arc::clone(&drata));
         assert!(prev.is_none());
         assert_eq!(reg.len(), 1);
@@ -97,8 +105,8 @@ mod tests {
     #[test]
     fn register_replaces_existing() {
         let mut reg = GrcConnectorRegistry::new();
-        let first: Arc<dyn GrcConnector> = Arc::new(DrataConnector::new());
-        let second: Arc<dyn GrcConnector> = Arc::new(DrataConnector::new());
+        let first: Arc<dyn GrcConnector> = Arc::new(drata());
+        let second: Arc<dyn GrcConnector> = Arc::new(drata());
         reg.register(Arc::clone(&first));
         let prev = reg.register(Arc::clone(&second));
         assert!(prev.is_some());
@@ -114,7 +122,7 @@ mod tests {
     #[test]
     fn kinds_sorted_by_wire() {
         let mut reg = GrcConnectorRegistry::new();
-        reg.register(Arc::new(DrataConnector::new()));
+        reg.register(Arc::new(drata()));
         let kinds = reg.kinds();
         assert_eq!(kinds, vec![GrcKind::Drata]);
     }

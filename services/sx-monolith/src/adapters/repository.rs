@@ -185,11 +185,18 @@ impl AssetRepositoryPort for InMemoryAssets {
         let Ok(g) = self.rows.lock() else {
             return Err(EngagementPortError::Internal("assets lock poisoned".into()));
         };
-        Ok(g.iter()
+        // Newest first, like the Postgres store; paging needs a fixed order.
+        let mut rows: Vec<&AssetView> = g
+            .iter()
             .filter(|((t, _), _)| t == tenant_id)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v)
+            .collect();
+        rows.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(a.id.cmp(&b.id)));
+        Ok(rows
+            .into_iter()
             .skip(offset as usize)
             .take(limit as usize)
+            .cloned()
             .collect())
     }
 
@@ -232,11 +239,18 @@ impl FindingRepositoryPort for InMemoryFindings {
                 "findings lock poisoned".into(),
             ));
         };
-        Ok(g.iter()
+        // Newest first, like the Postgres store; paging needs a fixed order.
+        let mut rows: Vec<&FindingView> = g
+            .iter()
             .filter(|((t, _), _)| t == tenant_id)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v)
+            .collect();
+        rows.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(a.id.cmp(&b.id)));
+        Ok(rows
+            .into_iter()
             .skip(offset as usize)
             .take(limit as usize)
+            .cloned()
             .collect())
     }
 

@@ -8,33 +8,21 @@
 //!
 //! ## Role-name mapping
 //!
-//! The HTTP surface carries plain role names. The adapter maps each name
-//! onto a static permission grant:
-//!
-//! | role name | granted permissions |
-//! | --------- | ------------------- |
-//! | `admin`   | `*:*` (full wildcard) |
-//! | `analyst` | `findings:read`, `findings:update`, `engagements:read`, `risk:calculate`, `reports:render`, `compliance:read` |
-//! | `ops`     | `assets:read`, `engagements:read`, `engagements:create`, `safety:trip`, `autonomy:run`, `cloud:inventory`, `admin:users` |
-//! | `security_lead` | `engagement:read`, `engagement:approve` |
-//!
-//! `engagement:approve` (four-eyes sign-off for `active_exploit` /
-//! `red_team` engagements, `POST /v1/engagements/:id/approve`) is granted
-//! only to `security_lead` (and implicitly to `admin` via `*:*`). It is
-//! deliberately absent from `analyst` and `ops`.
-//!
-//! Unknown names are silently dropped.
+//! The HTTP surface carries plain role names: either a built-in role
+//! ([`sx_iam::service::builtin_role`]) or a custom role from the tenant's
+//! catalogue. Any other name is refused, and no account is created.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use secrecy::SecretString;
-use sx_api::port::{AdminUserListPort, CreateUserPort, Phase3PortError};
+use sx_api::port::{AdminUserListPort, CreateUserPort, Phase3PortError, RolesPort};
 use sx_api::view::admin_view::{
     AdminUserSummaryView, CreateUserRequestView, CreateUserResponseView,
 };
 use sx_iam::controller::{CreateUserInput, CreateUserUseCase};
 use sx_iam::domain::{Permission, Role, RoleId, TenantId};
+use sx_iam::service::builtin_role::{builtin_role, BUILTIN_ROLES};
 use sx_iam::service::Argon2idHasher;
 use sx_iam::IamError;
 
@@ -54,13 +42,20 @@ pub(crate) struct AdminBundle {
 /// Build the admin bundle from the shared user repo + Argon2id hasher
 /// held by the IAM bundle. The repo may be in-memory or Postgres-backed
 /// — the unified [`MonolithUserRepo`] enum dispatches.
-pub(crate) fn build(users: Arc<MonolithUserRepo>, hasher: Arc<Argon2idHasher>) -> AdminBundle {
+pub(crate) fn build(
+    users: Arc<MonolithUserRepo>,
+    hasher: Arc<Argon2idHasher>,
+    roles: Arc<dyn RolesPort>,
+) -> AdminBundle {
     let uc: SharedCreateUser = CreateUserUseCase::new(Arc::clone(&users), hasher);
     let list_port: Arc<dyn AdminUserListPort> = Arc::new(AdminUserListAdapter {
         users: Arc::clone(&users),
     });
     AdminBundle {
-        create_user: Arc::new(AdminAdapter { uc: Arc::new(uc) }),
+        create_user: Arc::new(AdminAdapter {
+            uc: Arc::new(uc),
+            roles,
+        }),
         admin_user_list: list_port,
     }
 }
@@ -119,6 +114,55 @@ impl AdminUserListPort for AdminUserListAdapter {
 /// Concrete admin adapter wrapping [`SharedCreateUser`].
 struct AdminAdapter {
     uc: Arc<SharedCreateUser>,
+    roles: Arc<dyn RolesPort>,
+}
+
+impl AdminAdapter {
+    /// Resolve role names, refusing any that is neither built in nor in the
+    /// tenant's catalogue. Unknown names used to be dropped, which created an
+    /// account that could log in but was refused everywhere.
+    async fn resolve_roles(
+        &self,
+        tenant: TenantId,
+        names: &[String],
+    ) -> Result<Vec<Role>, Phase3PortError> {
+        let mut out = Vec::with_capacity(names.len());
+        let mut custom = None;
+        for name in names {
+            if let Some(role) = builtin_role(name, tenant) {
+                out.push(role);
+                continue;
+            }
+            if custom.is_none() {
+                custom = Some(self.roles.list(&tenant.to_string()).await?.roles);
+            }
+            let found = custom
+                .iter()
+                .flatten()
+                .find(|r| r.name == *name)
+                .ok_or_else(|| {
+                    Phase3PortError::Invalid(format!(
+                        "unknown role \"{name}\"; use a custom role or one of: {}",
+                        BUILTIN_ROLES.join(", ")
+                    ))
+                })?;
+            out.push(Role {
+                id: found
+                    .id
+                    .parse()
+                    .map(RoleId::from_uuid)
+                    .map_err(|_| Phase3PortError::Internal("stored role id".into()))?,
+                tenant_id: tenant,
+                name: found.name.clone(),
+                permissions: found
+                    .permissions
+                    .iter()
+                    .filter_map(|p| Permission::parse(p).ok())
+                    .collect(),
+            });
+        }
+        Ok(out)
+    }
 }
 
 #[async_trait]
@@ -131,11 +175,7 @@ impl CreateUserPort for AdminAdapter {
             .map(TenantId::from_uuid)
             .map_err(|_| Phase3PortError::Invalid("invalid tenant_id".into()))?;
 
-        let roles: Vec<Role> = req
-            .roles
-            .iter()
-            .filter_map(|name| role_for_name(name, tenant))
-            .collect();
+        let roles = self.resolve_roles(tenant, &req.roles).await?;
 
         let input = CreateUserInput {
             tenant_id: tenant,
@@ -158,49 +198,6 @@ impl CreateUserPort for AdminAdapter {
     }
 }
 
-/// Map a role name onto a concrete [`Role`] under the given tenant.
-///
-/// Unknown names return `None` so the caller's `filter_map` drops them.
-fn role_for_name(name: &str, tenant: TenantId) -> Option<Role> {
-    let perms: Vec<Permission> = match name {
-        "admin" => Permission::parse("*:*").ok().into_iter().collect(),
-        "analyst" => [
-            "findings:read",
-            "findings:update",
-            "engagements:read",
-            "risk:calculate",
-            "reports:render",
-            "compliance:read",
-        ]
-        .iter()
-        .filter_map(|p| Permission::parse(p).ok())
-        .collect(),
-        "ops" => [
-            "assets:read",
-            "engagements:read",
-            "engagements:create",
-            "safety:trip",
-            "autonomy:run",
-            "cloud:inventory",
-            "admin:users",
-        ]
-        .iter()
-        .filter_map(|p| Permission::parse(p).ok())
-        .collect(),
-        "security_lead" => ["engagement:read", "engagement:approve"]
-            .iter()
-            .filter_map(|p| Permission::parse(p).ok())
-            .collect(),
-        _ => return None,
-    };
-    Some(Role {
-        id: RoleId::new(),
-        tenant_id: tenant,
-        name: name.to_string(),
-        permissions: perms,
-    })
-}
-
 /// Translate an [`IamError`] into the shared [`Phase3PortError`] surface
 /// the HTTP layer already knows how to map onto an HTTP status.
 fn map_iam_error(e: IamError) -> Phase3PortError {
@@ -216,6 +213,10 @@ fn map_iam_error(e: IamError) -> Phase3PortError {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn test_roles(users: &Arc<MonolithUserRepo>) -> Arc<dyn RolesPort> {
+        crate::adapters::roles::build(Arc::clone(users), None).roles
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
     use sx_iam::config::{LockoutPolicy, PasswordConfig};
@@ -274,7 +275,7 @@ mod tests {
     async fn admin_adapter_creates_user_and_can_login() {
         let users = Arc::new(MonolithUserRepo::in_memory());
         let hasher = fast_hasher();
-        let bundle = build(Arc::clone(&users), Arc::clone(&hasher));
+        let bundle = build(Arc::clone(&users), Arc::clone(&hasher), test_roles(&users));
 
         let tenant_id = valid_tenant();
         let resp = bundle
@@ -321,7 +322,7 @@ mod tests {
     async fn admin_adapter_returns_conflict_on_duplicate_email() {
         let users = Arc::new(MonolithUserRepo::in_memory());
         let hasher = fast_hasher();
-        let bundle = build(Arc::clone(&users), Arc::clone(&hasher));
+        let bundle = build(Arc::clone(&users), Arc::clone(&hasher), test_roles(&users));
 
         let tenant_id = valid_tenant();
         bundle
@@ -355,7 +356,8 @@ mod tests {
     async fn admin_adapter_rejects_invalid_tenant_id() {
         let users = Arc::new(MonolithUserRepo::in_memory());
         let hasher = fast_hasher();
-        let bundle = build(users, hasher);
+        let roles = test_roles(&users);
+        let bundle = build(users, hasher, roles);
         let err = bundle
             .create_user
             .create(CreateUserRequestView {
@@ -369,60 +371,28 @@ mod tests {
         assert!(matches!(err, Phase3PortError::Invalid(_)));
     }
 
-    #[test]
-    fn role_for_name_admin_grants_wildcard() {
-        let tenant = TenantId::new();
-        let role = role_for_name("admin", tenant).expect("admin role");
-        assert_eq!(role.name, "admin");
-        assert!(role
-            .permissions
-            .iter()
-            .any(|p| p.resource() == "*" && p.action() == "*"));
-    }
-
-    #[test]
-    fn role_for_name_unknown_drops() {
-        let tenant = TenantId::new();
-        assert!(role_for_name("unknown", tenant).is_none());
-    }
-
-    #[test]
-    fn role_for_name_analyst_has_six_permissions() {
-        let tenant = TenantId::new();
-        let role = role_for_name("analyst", tenant).expect("analyst role");
-        assert_eq!(role.permissions.len(), 6);
-    }
-
-    #[test]
-    fn engagement_approve_granted_only_to_security_lead_and_admin() {
-        let tenant = TenantId::new();
-        let approve = Permission::parse("engagement:approve").unwrap();
-        let grants = |name: &str| {
-            role_for_name(name, tenant)
-                .unwrap()
-                .permissions
-                .iter()
-                .any(|p| {
-                    (p.resource() == approve.resource() || p.resource() == "*")
-                        && (p.action() == approve.action() || p.action() == "*")
-                })
-        };
-        assert!(grants("security_lead"));
-        assert!(grants("admin"));
-        assert!(!grants("analyst"));
-        assert!(!grants("ops"));
-        let lead = role_for_name("security_lead", tenant).unwrap();
-        assert_eq!(lead.permissions.len(), 2);
-    }
-
-    #[test]
-    fn role_for_name_ops_includes_admin_users() {
-        let tenant = TenantId::new();
-        let role = role_for_name("ops", tenant).expect("ops role");
-        assert!(role
-            .permissions
-            .iter()
-            .any(|p| p.resource() == "admin" && p.action() == "users"));
+    #[tokio::test]
+    async fn unknown_role_is_rejected_and_creates_nobody() {
+        let users = Arc::new(MonolithUserRepo::in_memory());
+        let bundle = build(Arc::clone(&users), fast_hasher(), test_roles(&users));
+        let tenant_id = valid_tenant();
+        let err = bundle
+            .create_user
+            .create(CreateUserRequestView {
+                tenant_id: tenant_id.clone(),
+                email: "typo@example.com".into(),
+                password: "correct horse battery staple".into(),
+                roles: vec!["Admin".into()],
+            })
+            .await
+            .expect_err("unknown role must be refused");
+        assert!(matches!(err, Phase3PortError::Invalid(m) if m.contains("unknown role")));
+        assert!(bundle
+            .admin_user_list
+            .list_users(&tenant_id, 10, 0)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// Sanity-check the password hasher path: a freshly provisioned user
@@ -431,7 +401,7 @@ mod tests {
     async fn admin_adapter_hashes_password() {
         let users = Arc::new(MonolithUserRepo::in_memory());
         let hasher = fast_hasher();
-        let bundle = build(Arc::clone(&users), Arc::clone(&hasher));
+        let bundle = build(Arc::clone(&users), Arc::clone(&hasher), test_roles(&users));
         let tenant_id = valid_tenant();
         let _ = bundle
             .create_user

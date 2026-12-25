@@ -1,23 +1,20 @@
 //! Background outbound-webhook signing-key rotator job (MED-003).
 //!
 //! Drives [`sx_webhooks::WebhookKeyRotator::tick`] on a configured
-//! cadence over a tenant id list. The job owns one `tokio::task` per
+//! cadence over every tenant. The job owns one `tokio::task` per
 //! [`spawn`] invocation. On every tick:
 //!
-//! 1. Walks the per-tenant id list.
+//! 1. Lists the tenants.
 //! 2. Calls `rotator.tick(tenant_id, policy)` — the rotator is
 //!    responsible for "is this tenant due?" checks, minting, retiring,
 //!    and audit-emission.
 //! 3. Logs the outcome at `info` for an operator-friendly trail (kid +
 //!    reason only — no secret bytes).
 //!
-//! ## Tenant discovery
+//! ## Tenants
 //!
-//! For the MED-003 v1, the tenant list is the explicit set of keys in
-//! `cfg.tenant_overrides` plus a single "default" tenant if no
-//! overrides are set. A multi-tenant fan-out reading from `tenants`
-//! lands once the per-tenant config table is wired in — same
-//! follow-up shape as `intel_feeds_job`.
+//! Every tenant of the platform, read afresh on each tick, so a new tenant
+//! needs no restart. `cfg.tenant_overrides` adjusts the policy per tenant.
 //!
 //! ## Shutdown
 //!
@@ -25,8 +22,10 @@
 //! process shutdown. The composition root holds these handles in a
 //! `Vec<JoinHandle<()>>` so they live for the binary lifetime.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use sx_api::port::TenantRepositoryPort;
 use sx_config::schema::WebhookSigningRotationConfig;
 use sx_webhooks::signing::rotator::RotationPolicy;
 use sx_webhooks::WebhookKeyRotator;
@@ -34,18 +33,16 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 use tracing::{info, warn};
 
-/// Default placeholder tenant id used when the config supplies no
-/// per-tenant overrides. Mirrors the same approach used by the
-/// `intel_feeds_job` while the multi-tenant fan-out lands.
-pub(crate) const DEFAULT_TENANT_ID: &str = "00000000-0000-0000-0000-000000000000";
+/// Tenants read per page.
+const PAGE: u32 = 200;
 
 /// Spawn the background rotator. Returns `None` when
 /// `cfg.enabled` is `false` so the composition root can simply
 /// `let _ = spawn(...);`.
-#[allow(dead_code)]
 pub(crate) fn spawn(
     cfg: &WebhookSigningRotationConfig,
     rotator: WebhookKeyRotator,
+    tenants: Arc<dyn TenantRepositoryPort>,
 ) -> Option<JoinHandle<()>> {
     if !cfg.enabled {
         return None;
@@ -54,25 +51,10 @@ pub(crate) fn spawn(
     let tick_secs = cfg.tick_seconds.max(60);
     let cadence_days = cfg.cadence_days;
     let grace_days = cfg.grace_days;
-    let tenant_ids: Vec<String> = if cfg.tenant_overrides.is_empty() {
-        vec![DEFAULT_TENANT_ID.to_owned()]
-    } else {
-        cfg.tenant_overrides.keys().cloned().collect()
-    };
-    let per_tenant: Vec<(String, RotationPolicy)> = tenant_ids
-        .into_iter()
-        .map(|tid| {
-            let ovr = cfg.tenant_overrides.get(&tid).copied();
-            let (c, g) = ovr.map_or((cadence_days, grace_days), |o| {
-                (o.cadence_days, o.grace_days)
-            });
-            (tid, RotationPolicy::from_days(c, g))
-        })
-        .collect();
+    let overrides = cfg.tenant_overrides.clone();
 
     info!(
         target: "adapters.webhooks_rotation_job",
-        tenants = per_tenant.len(),
         tick_secs,
         cadence_days,
         grace_days,
@@ -84,8 +66,14 @@ pub(crate) fn spawn(
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            for (tenant_id, policy) in &per_tenant {
-                match rotator.tick(tenant_id, *policy).await {
+            for tenant_id in tenant_ids(tenants.as_ref()).await {
+                let (cadence, grace) = overrides
+                    .get(&tenant_id)
+                    .map_or((cadence_days, grace_days), |o| {
+                        (o.cadence_days, o.grace_days)
+                    });
+                let policy = RotationPolicy::from_days(cadence, grace);
+                match rotator.tick(&tenant_id, policy).await {
                     Ok(Some(outcome)) => {
                         info!(
                             target: "adapters.webhooks_rotation_job",
@@ -114,11 +102,30 @@ pub(crate) fn spawn(
     Some(handle)
 }
 
+async fn tenant_ids(tenants: &dyn TenantRepositoryPort) -> Vec<String> {
+    let mut ids = Vec::new();
+    loop {
+        let offset = ids.len() as u64;
+        match tenants.list_tenants(PAGE, offset).await {
+            Ok(page) => {
+                let last = page.len() < PAGE as usize;
+                ids.extend(page.into_iter().map(|t| t.id));
+                if last {
+                    return ids;
+                }
+            }
+            Err(e) => {
+                warn!(target: "adapters.webhooks_rotation_job", error = %e, "tenants not listed");
+                return ids;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use sx_webhooks::signing::audit::{InMemoryRotationAuditSink, RotationAuditSink};
     use sx_webhooks::signing::secret_cipher::{PlaintextCipher, SecretCipher};
     use sx_webhooks::signing::store::SigningKeyStore;
@@ -133,6 +140,12 @@ mod tests {
         (WebhookKeyRotator::new(store, cipher, audit), audit_inner)
     }
 
+    fn tenants() -> Arc<dyn TenantRepositoryPort> {
+        let store = Arc::new(crate::adapters::repository::InMemoryTenants::default());
+        crate::adapters::seed::tenant_only("01010101-0101-0101-0101-010101010101", "acme", &store);
+        store
+    }
+
     #[test]
     fn spawn_returns_none_when_disabled() {
         let cfg = WebhookSigningRotationConfig {
@@ -140,19 +153,19 @@ mod tests {
             ..Default::default()
         };
         let (rot, _audit) = rotator();
-        let h = spawn(&cfg, rot);
+        let h = spawn(&cfg, rot, tenants());
         assert!(h.is_none());
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn spawn_runs_first_tick_and_mints_default_tenant_key() {
+    async fn first_tick_mints_a_key_for_every_tenant() {
         let cfg = WebhookSigningRotationConfig {
             enabled: true,
             tick_seconds: 60,
             ..Default::default()
         };
         let (rot, audit) = rotator();
-        let h = spawn(&cfg, rot).expect("spawn must produce a handle when enabled");
+        let h = spawn(&cfg, rot, tenants()).expect("spawn must produce a handle when enabled");
         // Drive the first tick.
         tokio::time::advance(Duration::from_secs(61)).await;
         tokio::task::yield_now().await;
@@ -166,9 +179,6 @@ mod tests {
         }
         h.abort();
         let evs = audit.events();
-        assert!(
-            !evs.is_empty(),
-            "background tick must mint the default tenant's first key"
-        );
+        assert!(!evs.is_empty(), "the first tick must mint the tenant's key");
     }
 }

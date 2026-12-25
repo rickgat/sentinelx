@@ -628,6 +628,10 @@ fn row_to_asset_view(row: &PgRow) -> Result<AssetView, EngagementPortError> {
         .as_ref()
         .and_then(|t| t.0.get("source").and_then(serde_json::Value::as_str))
         .map_or(exposure, ToOwned::to_owned);
+    let kind = tags
+        .as_ref()
+        .and_then(|t| t.0.get("kind").and_then(serde_json::Value::as_str))
+        .map_or_else(|| kind.to_ascii_lowercase(), ToOwned::to_owned);
     let created_at: OffsetDateTime = row
         .try_get("created_at")
         .map_err(|e| EngagementPortError::Internal(format!("decode assets.created_at: {e}")))?;
@@ -717,21 +721,20 @@ const ASSET_COLUMNS: &str =
     "id, tenant_id, engagement_id, kind, fingerprint, exposure, criticality, tags, \
      created_at, updated_at";
 
-/// Normalise the API's free-form `kind` to the `assets.kind` CHECK vocabulary
-/// (case-insensitive); an unrecognised kind is a `400`.
+/// Map an API asset kind to the `assets.kind` CHECK vocabulary; the wire
+/// kind itself is kept in `tags.kind`. An unrecognised kind is refused.
 fn normalize_asset_kind(raw: &str) -> Result<&'static str, EngagementPortError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "host" => Ok("Host"),
-        "service" => Ok("Service"),
-        "webapp" => Ok("Webapp"),
-        "cloud" => Ok("Cloud"),
+        "service" | "repo" => Ok("Service"),
+        "webapp" | "url" => Ok("Webapp"),
+        "cloud" | "bucket" => Ok("Cloud"),
         "identity" => Ok("Identity"),
         "network" => Ok("Network"),
         "container" => Ok("Container"),
-        "dns" => Ok("Dns"),
+        "dns" | "domain" => Ok("Dns"),
         other => Err(EngagementPortError::Invalid(format!(
-            "unknown asset kind '{other}'; expected one of host, service, webapp, cloud, \
-             identity, network, container, dns"
+            "unknown asset kind '{other}'"
         ))),
     }
 }
@@ -796,7 +799,8 @@ impl AssetWritePort for PgAssetWriteAdapter {
         let row = sqlx::query(&format!(
             "INSERT INTO assets \
                  (id, tenant_id, engagement_id, kind, fingerprint, exposure, tags) \
-             VALUES ($1, $2, $3, $4, $5, $6, jsonb_build_object('source', $7::text)) \
+             VALUES ($1, $2, $3, $4, $5, $6, \
+                     jsonb_build_object('source', $7::text, 'kind', $8::text)) \
              RETURNING {ASSET_COLUMNS}"
         ))
         .bind(id)
@@ -806,6 +810,7 @@ impl AssetWritePort for PgAssetWriteAdapter {
         .bind(&req.identifier)
         .bind(exposure)
         .bind(&req.source)
+        .bind(req.kind.trim().to_ascii_lowercase())
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| map_asset_write_error(&e))?;
@@ -833,8 +838,8 @@ impl AssetWritePort for PgAssetWriteAdapter {
                  kind = COALESCE($3, kind), \
                  fingerprint = COALESCE($4, fingerprint), \
                  exposure = COALESCE($5, exposure), \
-                 tags = CASE WHEN $6::text IS NULL THEN tags \
-                             ELSE jsonb_set(tags, '{{source}}', to_jsonb($6::text)) END, \
+                 tags = tags || jsonb_strip_nulls( \
+                     jsonb_build_object('source', $6::text, 'kind', $7::text)), \
                  updated_at = now() \
              WHERE tenant_id = $1 AND id = $2 \
              RETURNING {ASSET_COLUMNS}"
@@ -845,6 +850,7 @@ impl AssetWritePort for PgAssetWriteAdapter {
         .bind(req.identifier.as_deref())
         .bind(exposure)
         .bind(req.source.as_deref())
+        .bind(req.kind.as_ref().map(|k| k.trim().to_ascii_lowercase()))
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_asset_write_error(&e))?;
@@ -893,11 +899,13 @@ struct PgFindingsAdapter {
 
 /// Internal helper translating a single `findings` row to the wire DTO.
 ///
-/// The `findings` schema has no `cvss` column (CVSS lives on the `cves`
-/// table) and no `updated_at` column; we project `detected_at` into the
-/// API's `first_seen` and the later of `last_seen_at` and
+/// The `findings` schema has no `updated_at` column; we project
+/// `detected_at` into the API's `first_seen` and the later of `last_seen_at` and
 /// `triaged_at | resolved_at | detected_at` into `last_seen`.
 fn row_to_finding_view(row: &PgRow) -> Result<FindingView, EngagementPortError> {
+    let decode = |column: &str, e: &sqlx::Error| {
+        EngagementPortError::Internal(format!("decode findings.{column}: {e}"))
+    };
     let id: Uuid = row
         .try_get("id")
         .map_err(|e| EngagementPortError::Internal(format!("decode findings.id: {e}")))?;
@@ -944,25 +952,18 @@ fn row_to_finding_view(row: &PgRow) -> Result<FindingView, EngagementPortError> 
         id: id.to_string(),
         tenant_id: tenant_id.to_string(),
         asset_id: asset_id.to_string(),
-        severity,
-        status,
+        severity: severity.to_ascii_lowercase(),
+        status: wire_finding_status(&status).to_owned(),
         title,
         description,
-        // The `findings` schema does not carry a per-row CVSS score; the
-        // composite risk model derives CVSS from the linked CVE record.
-        cvss: None,
-        // CVE linkage on the `findings` row is not projected through the
-        // current SQL — Phase-3.5 schema work will surface it via a
-        // dedicated join. For now this stays `None` and the engagement
-        // aggregate flow skips these rows.
-        cve_id: None,
+        cvss: row.try_get("cvss").map_err(|e| decode("cvss", &e))?,
+        cve_id: row.try_get("cve_id").map_err(|e| decode("cve_id", &e))?,
         first_seen: rfc3339(detected_at),
         last_seen: rfc3339(last_seen_ts),
-        // The `findings` schema does not yet carry a JSON metadata
-        // column. Until that lands, every Postgres-sourced row reports
-        // `None`, which `extract_factor` collapses to the identity
-        // factor — matching the Phase-3.5+2 fallback contract.
-        metadata: None,
+        metadata: row
+            .try_get::<Option<sqlx::types::Json<serde_json::Value>>, _>("metadata")
+            .map_err(|e| decode("metadata", &e))?
+            .map(|j| j.0),
     })
 }
 
@@ -979,7 +980,7 @@ impl FindingRepositoryPort for PgFindingsAdapter {
 
         let rows = sqlx::query(
             "SELECT id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                    title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
+                    title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at, cvss, cve_id, metadata \
              FROM findings WHERE tenant_id = $1 \
              ORDER BY detected_at DESC, id LIMIT $2 OFFSET $3",
         )
@@ -1006,7 +1007,7 @@ impl FindingRepositoryPort for PgFindingsAdapter {
 
         let row = sqlx::query(
             "SELECT id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                    title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
+                    title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at, cvss, cve_id, metadata \
              FROM findings WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_uuid)
@@ -1051,15 +1052,15 @@ impl FindingRepositoryPort for PgFindingsAdapter {
                  resolved_at = CASE \
                     WHEN $3 IN ('Resolved', 'FalsePositive', 'AcceptedRisk') \
                         THEN COALESCE(resolved_at, now()) \
-                    ELSE resolved_at \
+                    ELSE NULL \
                  END \
              WHERE tenant_id = $1 AND id = $2 \
              RETURNING id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                       title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at",
+                       title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at, cvss, cve_id, metadata",
         )
         .bind(tenant_uuid)
         .bind(finding_uuid)
-        .bind(new_status)
+        .bind(storage_finding_status(new_status))
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_sqlx_error(&e))?;
@@ -1094,7 +1095,7 @@ impl FindingRepositoryPort for PgFindingsAdapter {
         // CHECK constraints use the storage enums (`High`, `New`). Map here
         // so every emitter's insert is valid against the schema.
         let severity = normalize_finding_severity(&view.severity);
-        let status = normalize_new_finding_status(&view.status);
+        let status = storage_finding_status(&view.status);
 
         let mut tx = begin_tenant_tx(&self.pool, tenant_uuid, self.stmt_timeout_ms).await?;
 
@@ -1107,21 +1108,25 @@ impl FindingRepositoryPort for PgFindingsAdapter {
             "WITH inserted AS ( \
                 INSERT INTO findings ( \
                     id, tenant_id, engagement_id, asset_id, rule_id, \
-                    severity, status, title, description, detected_at \
+                    severity, status, title, description, detected_at, \
+                    resolved_at, cvss, cve_id, metadata \
                 ) VALUES ( \
                     $1, $2, $3, $4, $5, \
-                    $6, $7, $8, $9, COALESCE($10, now()) \
+                    $6, $7, $8, $9, COALESCE($10, now()), \
+                    CASE WHEN $7 IN ('Resolved', 'FalsePositive', 'AcceptedRisk') \
+                         THEN now() END, \
+                    $11, $12, $13 \
                 ) \
                 ON CONFLICT (id) DO NOTHING \
                 RETURNING id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                          title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
+                          title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at, cvss, cve_id, metadata \
             ) \
             SELECT id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                   title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
+                   title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at, cvss, cve_id, metadata \
             FROM inserted \
             UNION ALL \
             SELECT id, tenant_id, engagement_id, asset_id, rule_id, severity, status, \
-                   title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at \
+                   title, description, evidence_refs, detected_at, triaged_at, resolved_at, last_seen_at, cvss, cve_id, metadata \
             FROM findings WHERE id = $1 AND tenant_id = $2 \
             LIMIT 1",
         )
@@ -1135,6 +1140,9 @@ impl FindingRepositoryPort for PgFindingsAdapter {
         .bind(&view.title)
         .bind(&view.description)
         .bind(detected_at)
+        .bind(view.cvss)
+        .bind(view.cve_id.as_deref())
+        .bind(view.metadata.as_ref().map(sqlx::types::Json))
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_sqlx_error(&e))?;
@@ -1240,16 +1248,31 @@ fn normalize_finding_severity(raw: &str) -> String {
     }
 }
 
-/// Map a wire status for a *new* finding onto the `findings.status` CHECK
-/// vocabulary. Only the non-terminal states are mapped: an insert never
-/// sets `resolved_at`, so a terminal status would violate the table's
-/// resolved-timestamp CHECK regardless. Unknown values pass through.
-fn normalize_new_finding_status(raw: &str) -> String {
+/// Map a wire finding status onto the `findings.status` CHECK vocabulary.
+/// Unknown values pass through so the CHECK rejects them.
+fn storage_finding_status(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "open" | "new" => "New".to_owned(),
-        "triaged" => "Triaged".to_owned(),
-        "in_progress" | "inprogress" => "InProgress".to_owned(),
-        _ => raw.to_owned(),
+        "open" | "new" => "New",
+        "triaged" => "Triaged",
+        "in_progress" | "inprogress" => "InProgress",
+        "closed" | "resolved" => "Resolved",
+        "false_positive" | "falsepositive" => "FalsePositive",
+        "accepted" | "acceptedrisk" => "AcceptedRisk",
+        _ => raw,
+    }
+    .to_owned()
+}
+
+/// Inverse of [`storage_finding_status`]: what the API reports.
+fn wire_finding_status(stored: &str) -> &str {
+    match stored {
+        "New" => "open",
+        "Triaged" => "triaged",
+        "InProgress" => "in_progress",
+        "Resolved" => "closed",
+        "FalsePositive" => "false_positive",
+        "AcceptedRisk" => "accepted",
+        other => other,
     }
 }
 
@@ -1305,9 +1328,9 @@ mod tests {
                 .await
                 .expect("tenant tx");
             sqlx::query(
-                "INSERT INTO engagements \
-                     (id, tenant_id, name, window_start, window_end, status, intensity) \
-                 VALUES ($1, $2, 'E', now(), now() + interval '1 day', 'Active', 'standard')",
+                "INSERT INTO engagement_aggregates \
+                     (engagement_id, tenant_id, name, status, aggregate) \
+                 VALUES ($1, $2, 'live test', 'active', '{}')",
             )
             .bind(engagement)
             .bind(tenant)
@@ -1337,7 +1360,7 @@ mod tests {
                 .await
                 .expect("create");
             asset_id = view.id.clone();
-            assert_eq!(view.kind, "Host", "kind normalised to the enum");
+            assert_eq!(view.kind, "host");
             assert_eq!(view.identifier, "api.example");
             assert_eq!(
                 view.source, "manual",
@@ -1407,7 +1430,7 @@ mod tests {
                 .get(&tenant.to_string(), &asset_id)
                 .await
                 .expect("asset survived restart");
-            assert_eq!(got.kind, "Host");
+            assert_eq!(got.kind, "host");
             assert_eq!(got.source, "manual", "source survived restart");
 
             let wr = PgAssetWriteAdapter {
@@ -1426,7 +1449,7 @@ mod tests {
                 )
                 .await
                 .expect("update");
-            assert_eq!(updated.kind, "Dns");
+            assert_eq!(updated.kind, "dns");
             assert_eq!(
                 updated.identifier, "api.example",
                 "untouched field preserved"
@@ -1505,12 +1528,22 @@ mod tests {
         ] {
             assert_eq!(normalize_finding_severity(wire), db);
         }
-        assert_eq!(normalize_new_finding_status("open"), "New");
-        assert_eq!(normalize_new_finding_status("New"), "New");
-        assert_eq!(normalize_new_finding_status("triaged"), "Triaged");
-        assert_eq!(normalize_new_finding_status("in_progress"), "InProgress");
+        assert_eq!(storage_finding_status("open"), "New");
+        assert_eq!(storage_finding_status("New"), "New");
+        assert_eq!(storage_finding_status("triaged"), "Triaged");
+        assert_eq!(storage_finding_status("in_progress"), "InProgress");
         // Unknown values pass through so the SQL CHECK still rejects them.
         assert_eq!(normalize_finding_severity("bogus"), "bogus");
-        assert_eq!(normalize_new_finding_status("closed"), "closed");
+        assert_eq!(storage_finding_status("bogus"), "bogus");
+        for wire in [
+            "open",
+            "triaged",
+            "in_progress",
+            "closed",
+            "false_positive",
+            "accepted",
+        ] {
+            assert_eq!(wire_finding_status(&storage_finding_status(wire)), wire);
+        }
     }
 }

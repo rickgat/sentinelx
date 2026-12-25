@@ -113,7 +113,7 @@ pub async fn logout(
 ) -> Result<impl IntoResponse, ApiError> {
     state
         .logout
-        .revoke(&user.claims.jti)
+        .revoke(&user.claims.jti, &user.claims.sid)
         .await
         .map_err(map_iam)?;
     Ok(StatusCode::NO_CONTENT)

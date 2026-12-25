@@ -651,9 +651,23 @@ impl EmailDispatcher for RecordingDispatcher {
     }
 }
 
+/// How the connection to the relay is protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SmtpSecurity {
+    /// Upgrade with STARTTLS (usually port 587).
+    #[default]
+    Starttls,
+    /// TLS from the first byte (usually port 465).
+    Tls,
+    /// No encryption; for a relay on the same machine only.
+    None,
+}
+
 /// SMTP credentials passed to [`LettreSmtpDispatcher::new`].
 #[derive(Debug, Clone)]
 pub struct SmtpConfig {
+    /// Connection protection.
+    pub security: SmtpSecurity,
     /// SMTP relay hostname.
     pub host: String,
     /// SMTP port (e.g. 465 for SMTPS, 587 for STARTTLS).
@@ -683,6 +697,8 @@ pub struct LettreSmtpDispatcher {
     transport: lettre::AsyncSmtpTransport<lettre::Tokio1Executor>,
 }
 
+type Smtp = lettre::AsyncSmtpTransport<lettre::Tokio1Executor>;
+
 impl LettreSmtpDispatcher {
     /// Build a lettre dispatcher from `cfg`.
     ///
@@ -696,16 +712,22 @@ impl LettreSmtpDispatcher {
             .from
             .parse::<lettre::message::Mailbox>()
             .map_err(|e| ReportError::invalid_context(format!("invalid from address: {e}")))?;
-        let creds = lettre::transport::smtp::authentication::Credentials::new(
-            cfg.username.clone(),
-            cfg.password.clone(),
-        );
-        let transport =
-            lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::relay(cfg.host.as_str())
-                .map_err(|e| ReportError::invalid_context(format!("smtp relay rejected: {e}")))?
-                .port(cfg.port)
-                .credentials(creds)
-                .build();
+        let builder = match cfg.security {
+            SmtpSecurity::Tls => Smtp::relay(&cfg.host),
+            SmtpSecurity::Starttls => Smtp::starttls_relay(&cfg.host),
+            SmtpSecurity::None => Ok(Smtp::builder_dangerous(&cfg.host)),
+        }
+        .map_err(|e| ReportError::invalid_context(format!("smtp relay rejected: {e}")))?
+        .port(cfg.port);
+        let builder = if cfg.username.is_empty() {
+            builder
+        } else {
+            builder.credentials(lettre::transport::smtp::authentication::Credentials::new(
+                cfg.username,
+                cfg.password,
+            ))
+        };
+        let transport = builder.build();
         Ok(Self {
             from_addr,
             transport,
@@ -2077,6 +2099,7 @@ mod tests {
     #[test]
     fn lettre_smtp_dispatcher_rejects_invalid_from() {
         let cfg = SmtpConfig {
+            security: SmtpSecurity::Starttls,
             host: "smtp.example.com".to_owned(),
             port: 587,
             username: "u".to_owned(),
@@ -2094,6 +2117,7 @@ mod tests {
     #[tokio::test]
     async fn lettre_smtp_dispatcher_builds_with_valid_config() {
         let cfg = SmtpConfig {
+            security: SmtpSecurity::Starttls,
             host: "smtp.example.com".to_owned(),
             port: 587,
             username: "u".to_owned(),

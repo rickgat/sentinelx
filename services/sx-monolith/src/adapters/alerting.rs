@@ -67,11 +67,10 @@ impl AlertingFindingRepo {
             kind: IncidentKind::FindingEmitted,
             severity: sev,
             tenant_id: view.tenant_id.clone(),
-            title: {
-                let mut t = format!("[{}] {}", view.severity.to_uppercase(), view.title);
-                t.truncate(255);
-                t
-            },
+            title: format!("[{}] {}", view.severity.to_uppercase(), view.title)
+                .chars()
+                .take(255)
+                .collect(),
             description: view.description.clone(),
             finding: Some(sx_integrations::FindingDigest {
                 id: view.id.clone(),

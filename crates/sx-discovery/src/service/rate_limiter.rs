@@ -26,6 +26,12 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::DiscoveryError;
 
+/// How long a scanner waits for its turn before giving up on a target.
+///
+/// Giving up at once would silently skip checks whenever a target needs more
+/// probes than the burst allows (six ports against a burst of four).
+pub const RATE_LIMIT_WAIT: Duration = Duration::from_secs(10);
+
 /// Configuration for the composite rate limiter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimiterConfig {

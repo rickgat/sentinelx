@@ -189,7 +189,8 @@ impl JwksOidcVerifier {
         Ok(parsed)
     }
 
-    async fn jwks(&self) -> Result<JwkSet, IamError> {
+    /// The `IdP`'s current signing keys, from cache while it is fresh.
+    pub async fn jwks(&self) -> Result<JwkSet, IamError> {
         // Read-fast path: the cache is fresh.
         {
             let guard = self.cache.read().await;

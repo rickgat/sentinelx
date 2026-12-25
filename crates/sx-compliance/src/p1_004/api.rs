@@ -69,9 +69,8 @@ pub struct ListBundlesResponse {
 
 /// Response body for `GET /v1/compliance/evidence/bundles/{id}/download`.
 ///
-/// We return the metadata + a short-lived pre-signed download URL
-/// rather than streaming bytes through the gateway so the audit log
-/// records *who* asked for *which* bundle.
+/// Carries the bundle itself, so every download passes the API and its
+/// audit log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadBundleResponse {
     /// Run id.
@@ -80,10 +79,12 @@ pub struct DownloadBundleResponse {
     pub bundle_key: String,
     /// Lowercase hex SHA-256.
     pub bundle_sha256: String,
-    /// Pre-signed URL valid for `expires_in_seconds`.
-    pub presigned_url: String,
-    /// Lifetime of the pre-signed URL in seconds.
-    pub expires_in_seconds: u32,
+    /// Suggested file name.
+    pub filename: String,
+    /// Size of the decoded bundle.
+    pub size_bytes: u64,
+    /// The bundle, base64-encoded.
+    pub inline_payload: String,
 }
 
 #[cfg(test)]

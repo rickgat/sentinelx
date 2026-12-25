@@ -351,6 +351,7 @@ impl ScopeValidator for InMemoryScopeValidator {
 
 fn target_matches(rule: &ScopeTarget, candidate: &ScopeTarget) -> bool {
     match (rule, candidate) {
+        (ScopeTarget::Ip(a), ScopeTarget::Ip(b)) => a == b,
         (ScopeTarget::Cidr(net), ScopeTarget::Ip(ip)) => net.contains(ip),
         (ScopeTarget::Cidr(rule_net), ScopeTarget::Cidr(cand_net)) => {
             rule_net.contains(&cand_net.network()) && rule_net.prefix_len() <= cand_net.prefix_len()

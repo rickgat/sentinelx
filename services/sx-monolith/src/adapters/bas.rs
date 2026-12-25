@@ -7,15 +7,10 @@
 //!   that ship today.
 //! - A [`SafetyPipeline`] fronting the four-gate sequence
 //!   (mode → window → approval → kill_switch).
-//! - An [`InMemoryKillSwitchPort`] used in dev mode. Production wires this
-//!   to the shared `sx-engagement` kill switch via a Phase-3.5 adapter.
+//! - An [`EngagementKillSwitch`] over the platform's kill switch, so
+//!   `POST /v1/safety/killswitch/trip` stops BAS runs like every other scan.
 //!
-//! The bundle exposes:
-//!
-//! - `run_use_case` — the public BAS entry point.
-//! - `kill_switch`  — the `KillSwitchPort` trait object so the parent
-//!   composition root can hand the same handle to other subsystems
-//!   (autonomy, API admin routes, etc).
+//! [`EngagementGuard`] binds a run to an engagement of the caller's tenant.
 //!
 //! The sibling gates ([`ModeGate`], [`WindowGate`], [`DualApprovalGate`])
 //! are stateless and constructed in place by `SafetyPipeline::new`. The
@@ -24,12 +19,14 @@
 //! not need to wire the ceiling into the registry itself — the registered
 //! safe-only techniques all top out at `SafeInteractive` or below.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
+use sx_api::port::{BasRunHistoryPort, Phase3PortError};
+use sx_api::view::bas_view::BasRunHistoryView;
 use sx_bas::controller::run_simulation::RunSimulationUseCase;
 use sx_bas::error::BasError;
+use sx_bas::model::mode::AttackMode;
 use sx_bas::service::kill_switch_gate::{KillSwitchGate, KillSwitchPort};
 use sx_bas::service::registry::TechniqueRegistry;
 use sx_bas::service::safety_pipeline::SafetyPipeline;
@@ -64,99 +61,188 @@ use sx_bas::technique::privilege_escalation::t1078_004_cloud_accounts::T1078004C
 use sx_bas::technique::privilege_escalation::t1134_access_token_manipulation::T1134AccessTokenManipulation;
 use sx_bas::technique::privilege_escalation::t1548_abuse_elevation_control::T1548AbuseElevationControl;
 use sx_bas::technique::privilege_escalation::t1611_escape_to_host::T1611EscapeToHost;
+use sx_core::value_object::ids::{EngagementId, TenantId};
+use sx_engagement::model::EngagementStatus;
+use sx_engagement::port::EngagementRepository;
+use sx_engagement::service::kill_switch::{KillSwitch, KillSwitchScope};
+use time::OffsetDateTime;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Notify;
 use tracing::info;
+
+use super::doc_store::{DocStore, Docs};
 
 /// Bundle returned by [`build`].
 pub(crate) struct BasBundle {
     /// Public BAS entry point — runs one technique through the full safety
     /// pipeline.
     pub run_use_case: Arc<RunSimulationUseCase>,
-    /// The shared kill-switch handle. Production wires the same `Arc` to
-    /// the engagement-side kill-switch adapter so a single trip aborts
-    /// every in-flight simulation.
-    pub kill_switch: Arc<dyn KillSwitchPort>,
+    /// Binds runs to engagements of the caller's tenant.
+    pub guard: Arc<EngagementGuard>,
 }
 
-/// In-process [`KillSwitchPort`] backed by a single [`Notify`] and an
-/// atomic flag. Mirrors the shape of `sx_bas::service::kill_switch_gate::
-/// NotifyKillSwitchPort` but lives inside the monolith so the wider
-/// composition root can construct it directly without depending on
-/// crate-internal helpers that may evolve.
+/// Someone waiting for a trip that covers `(tenant, engagement)`.
+type Waiter = (TenantId, EngagementId, Weak<Notify>);
+
+/// [`KillSwitchPort`] backed by the platform's engagement kill switch.
 #[derive(Debug)]
-struct InMemoryKillSwitchPort {
-    notify: Arc<Notify>,
-    tripped: AtomicBool,
+struct EngagementKillSwitch {
+    inner: Arc<dyn KillSwitch>,
+    waiters: Arc<Mutex<Vec<Waiter>>>,
 }
 
-impl InMemoryKillSwitchPort {
-    fn new() -> Self {
-        Self {
-            notify: Arc::new(Notify::new()),
-            tripped: AtomicBool::new(false),
-        }
+impl EngagementKillSwitch {
+    /// Must run inside a Tokio runtime: a task forwards trips to runs that
+    /// are already executing.
+    fn new(inner: Arc<dyn KillSwitch>) -> Self {
+        let waiters: Arc<Mutex<Vec<Waiter>>> = Arc::default();
+        let mut trips = inner.subscribe();
+        let registered = Arc::downgrade(&waiters);
+        tokio::spawn(async move {
+            loop {
+                let scope = match trips.recv().await {
+                    Ok(event) => event.scope,
+                    // Missed some: stop everything rather than guess which.
+                    Err(RecvError::Lagged(_)) => KillSwitchScope::Global,
+                    Err(RecvError::Closed) => return,
+                };
+                let Some(waiters) = registered.upgrade() else {
+                    return;
+                };
+                let Ok(waiters) = waiters.lock() else { return };
+                for (tenant, engagement, notify) in waiters.iter() {
+                    if covers(scope, *tenant, *engagement) {
+                        if let Some(notify) = notify.upgrade() {
+                            notify.notify_waiters();
+                            // Leaves a permit for a run that is not waiting yet.
+                            notify.notify_one();
+                        }
+                    }
+                }
+            }
+        });
+        Self { inner, waiters }
+    }
+}
+
+fn covers(scope: KillSwitchScope, tenant: TenantId, engagement: EngagementId) -> bool {
+    match scope {
+        KillSwitchScope::Global => true,
+        KillSwitchScope::Tenant(t) => t == tenant,
+        KillSwitchScope::Engagement(t, e) => t == tenant && e == engagement,
     }
 }
 
 #[async_trait]
-impl KillSwitchPort for InMemoryKillSwitchPort {
-    async fn is_tripped(&self) -> Result<bool, BasError> {
-        Ok(self.tripped.load(Ordering::SeqCst))
-    }
-
-    fn signal(&self) -> Arc<Notify> {
-        Arc::clone(&self.notify)
-    }
-}
-
-/// In-memory persistent BAS run history. Caps at 1000 entries — oldest
-/// rows are evicted to keep memory bounded. Used until a Postgres-backed
-/// adapter ships.
-#[derive(Debug, Default)]
-pub(crate) struct InMemoryBasRunHistory {
-    rows: std::sync::Mutex<Vec<sx_api::view::bas_view::BasRunHistoryView>>,
-}
-
-impl InMemoryBasRunHistory {
-    /// Maximum history depth retained in memory.
-    pub(crate) const CAP: usize = 1000;
-}
-
-#[async_trait]
-impl sx_api::port::BasRunHistoryPort for InMemoryBasRunHistory {
-    async fn record(
+impl KillSwitchPort for EngagementKillSwitch {
+    async fn is_tripped(
         &self,
-        entry: sx_api::view::bas_view::BasRunHistoryView,
-    ) -> Result<(), sx_api::port::Phase3PortError> {
-        let mut guard = self
-            .rows
-            .lock()
-            .map_err(|_| sx_api::port::Phase3PortError::Internal("history poisoned".into()))?;
-        // Idempotent on `simulation_id`.
-        if guard.iter().any(|r| r.simulation_id == entry.simulation_id) {
-            return Ok(());
+        tenant_id: TenantId,
+        engagement_id: EngagementId,
+    ) -> Result<bool, BasError> {
+        self.inner
+            .is_tripped(KillSwitchScope::Engagement(tenant_id, engagement_id))
+            .await
+            .map_err(|e| BasError::Internal(format!("kill switch: {e}")))
+    }
+
+    fn signal(&self, tenant_id: TenantId, engagement_id: EngagementId) -> Arc<Notify> {
+        let notify = Arc::new(Notify::new());
+        match self.waiters.lock() {
+            Ok(mut waiters) => {
+                waiters.retain(|(_, _, w)| w.strong_count() > 0);
+                waiters.push((tenant_id, engagement_id, Arc::downgrade(&notify)));
+            }
+            // Cannot promise delivery: abort the run instead.
+            Err(_) => notify.notify_one(),
         }
-        guard.insert(0, entry);
-        if guard.len() > Self::CAP {
-            guard.truncate(Self::CAP);
+        notify
+    }
+}
+
+/// Resolves the engagement a BAS run belongs to.
+pub(crate) struct EngagementGuard {
+    engagements: Arc<dyn EngagementRepository>,
+}
+
+impl std::fmt::Debug for EngagementGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngagementGuard").finish_non_exhaustive()
+    }
+}
+
+impl EngagementGuard {
+    pub(crate) fn new(engagements: Arc<dyn EngagementRepository>) -> Self {
+        Self { engagements }
+    }
+
+    /// The engagement must belong to `tenant_id`. Any mode above
+    /// `theoretical` also needs it to be active and inside its time window.
+    pub(crate) async fn authorize(
+        &self,
+        tenant_id: &str,
+        engagement_id: &str,
+        mode: AttackMode,
+    ) -> Result<(TenantId, EngagementId), Phase3PortError> {
+        let tenant = tenant_id
+            .parse::<TenantId>()
+            .map_err(|e| Phase3PortError::Invalid(format!("tenant_id: {e}")))?;
+        let id = engagement_id
+            .parse::<EngagementId>()
+            .map_err(|e| Phase3PortError::Invalid(format!("engagement_id: {e}")))?;
+        let engagement = self
+            .engagements
+            .find_by_id(tenant, id)
+            .await
+            .map_err(|e| Phase3PortError::Dependency(format!("engagement lookup: {e}")))?
+            .ok_or(Phase3PortError::NotFound)?;
+        if mode != AttackMode::Theoretical {
+            if engagement.status != EngagementStatus::Active {
+                return Err(Phase3PortError::Invalid(
+                    "the engagement must be active for this mode".to_owned(),
+                ));
+            }
+            if !engagement.window.contains(OffsetDateTime::now_utc()) {
+                return Err(Phase3PortError::Invalid(
+                    "outside the engagement's time window".to_owned(),
+                ));
+            }
         }
-        Ok(())
+        Ok((tenant, id))
+    }
+}
+
+/// BAS run history for `GET /v1/bas/runs`: the newest 1000 runs per tenant.
+#[derive(Debug)]
+pub(crate) struct BasRunHistory(Docs<BasRunHistoryView>);
+
+impl BasRunHistory {
+    pub(crate) fn new(docs: Arc<dyn DocStore>) -> Self {
+        Self(Docs::new(docs, "bas_run", 1000))
+    }
+}
+
+#[async_trait]
+impl BasRunHistoryPort for BasRunHistory {
+    async fn record(&self, entry: BasRunHistoryView) -> Result<(), Phase3PortError> {
+        Ok(self
+            .0
+            .put(&entry.tenant_id, &entry.simulation_id, &entry)
+            .await?)
     }
 
     async fn list(
         &self,
+        tenant_id: &str,
         engagement_id: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<sx_api::view::bas_view::BasRunHistoryView>, sx_api::port::Phase3PortError> {
-        let guard = self
-            .rows
-            .lock()
-            .map_err(|_| sx_api::port::Phase3PortError::Internal("history poisoned".into()))?;
-        let it = guard.iter().filter(|r| match engagement_id {
-            Some(want) => r.engagement_id.as_deref() == Some(want),
-            None => true,
-        });
-        Ok(it.take(limit).cloned().collect())
+    ) -> Result<Vec<BasRunHistoryView>, Phase3PortError> {
+        let mut runs = self.0.all(tenant_id).await?;
+        if let Some(want) = engagement_id {
+            runs.retain(|r| r.engagement_id.as_deref() == Some(want));
+        }
+        runs.truncate(limit);
+        Ok(runs)
     }
 }
 
@@ -166,8 +252,10 @@ impl sx_api::port::BasRunHistoryPort for InMemoryBasRunHistory {
 ///
 /// Returns an error if a technique fails to register (would indicate a
 /// duplicate `id` — a logic bug in this composition root).
-#[allow(dead_code)] // parent composition root wires this in
-pub(crate) fn build() -> anyhow::Result<BasBundle> {
+pub(crate) fn build(
+    kill_switch: Arc<dyn KillSwitch>,
+    engagements: Arc<dyn EngagementRepository>,
+) -> anyhow::Result<BasBundle> {
     // 1. Registry: register every safe-only technique that ships today.
     let mut registry = TechniqueRegistry::new();
     registry
@@ -204,10 +292,8 @@ pub(crate) fn build() -> anyhow::Result<BasBundle> {
     // SafetyPipeline still re-checks each one's ceiling at request time.
     register_p1_008_techniques(&mut registry)?;
 
-    // 2. Kill switch: in-memory port, exposed to the wider composition
-    //    root so a single trip aborts every running technique.
-    let kill_switch: Arc<dyn KillSwitchPort> = Arc::new(InMemoryKillSwitchPort::new());
-    let kill_switch_gate = KillSwitchGate::new(Arc::clone(&kill_switch));
+    // 2. Kill switch: the platform's own, so one trip aborts every run.
+    let kill_switch_gate = KillSwitchGate::new(Arc::new(EngagementKillSwitch::new(kill_switch)));
 
     // 3. Safety pipeline: composes ModeGate (default ceiling enforced by
     //    each technique's max_mode), WindowGate, DualApprovalGate
@@ -226,7 +312,7 @@ pub(crate) fn build() -> anyhow::Result<BasBundle> {
 
     Ok(BasBundle {
         run_use_case,
-        kill_switch,
+        guard: Arc::new(EngagementGuard::new(engagements)),
     })
 }
 
@@ -348,4 +434,67 @@ fn register_p1_008_techniques(registry: &mut TechniqueRegistry) -> anyhow::Resul
     );
 
     Ok(())
+}
+
+/// A repository holding one active engagement: `(repo, tenant, engagement)`.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) fn test_engagement() -> (Arc<dyn EngagementRepository>, String, String) {
+    use sx_engagement::model::intensity::ScanIntensity;
+    use sx_engagement::model::scope_target::ScopeTarget;
+    use sx_engagement::model::{Engagement, TimeWindow};
+    let (tenant, id) = (TenantId::new(), EngagementId::new());
+    let now = OffsetDateTime::now_utc();
+    let hour = time::Duration::hours(1);
+    let mut engagement = Engagement::new_draft(
+        id,
+        tenant,
+        "unit-test",
+        vec![ScopeTarget::domain("example.com".to_owned()).unwrap()],
+        TimeWindow::new(now - hour, now + hour).unwrap(),
+        ScanIntensity::SafeInteractive,
+        now,
+    )
+    .unwrap();
+    engagement
+        .transition_to(EngagementStatus::Active, now)
+        .unwrap();
+    let repo = super::engagement::InMemoryEngagementRepository::default();
+    repo.seed_one(engagement);
+    (Arc::new(repo), tenant.to_string(), id.to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use sx_engagement::service::kill_switch::{InMemoryKillSwitch, KillReason};
+
+    /// The defect this guards against: BAS had a private switch nobody could
+    /// trip, so the operator's kill switch did not stop it.
+    #[tokio::test]
+    async fn platform_kill_switch_reaches_bas() {
+        let platform: Arc<dyn KillSwitch> = Arc::new(InMemoryKillSwitch::new());
+        let port = EngagementKillSwitch::new(Arc::clone(&platform));
+        let (tenant, engagement) = (TenantId::new(), EngagementId::new());
+        let bystander = TenantId::new();
+        let running = port.signal(tenant, engagement);
+        let unaffected = port.signal(bystander, engagement);
+        assert!(!port.is_tripped(tenant, engagement).await.unwrap());
+
+        platform
+            .trip(KillSwitchScope::Tenant(tenant), KillReason::Manual)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), running.notified())
+            .await
+            .expect("a running simulation is told to stop");
+        assert!(port.is_tripped(tenant, engagement).await.unwrap());
+        assert!(!port.is_tripped(bystander, engagement).await.unwrap());
+        let quiet = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(quiet, unaffected.notified())
+            .await
+            .is_err());
+    }
 }

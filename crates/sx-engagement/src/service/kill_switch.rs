@@ -89,6 +89,9 @@ pub trait KillSwitch: Send + Sync + std::fmt::Debug {
     async fn trip(&self, scope: KillSwitchScope, reason: KillReason)
         -> Result<(), EngagementError>;
 
+    /// Release a trip of exactly `scope`. Idempotent; wider trips stay.
+    async fn reset(&self, scope: KillSwitchScope) -> Result<(), EngagementError>;
+
     /// Returns `true` when `scope` (or any wider scope that contains it) is
     /// tripped.
     async fn is_tripped(&self, scope: KillSwitchScope) -> Result<bool, EngagementError>;
@@ -167,6 +170,11 @@ impl KillSwitch for InMemoryKillSwitch {
             reason = %reason,
             "kill switch tripped",
         );
+        Ok(())
+    }
+
+    async fn reset(&self, scope: KillSwitchScope) -> Result<(), EngagementError> {
+        self.inner.tripped.write().await.remove(&scope);
         Ok(())
     }
 
@@ -288,6 +296,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(e1, e2);
+    }
+
+    #[tokio::test]
+    async fn reset_releases_only_the_given_scope() {
+        let ks = InMemoryKillSwitch::new();
+        let (a, b) = (TenantId::new(), TenantId::new());
+        for t in [a, b] {
+            ks.trip(KillSwitchScope::Tenant(t), KillReason::Manual)
+                .await
+                .unwrap();
+        }
+        ks.reset(KillSwitchScope::Tenant(a)).await.unwrap();
+        assert!(!ks.is_tripped(KillSwitchScope::Tenant(a)).await.unwrap());
+        assert!(ks.is_tripped(KillSwitchScope::Tenant(b)).await.unwrap());
     }
 
     #[tokio::test]

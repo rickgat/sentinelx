@@ -30,6 +30,14 @@ export const viewport: Viewport = {
   themeColor: "#09090b",
 };
 
+/**
+ * Render every page per request. The middleware sends a CSP whose script
+ * nonce changes on each response, and Next can only stamp that nonce on HTML
+ * it renders at request time. A prerendered page (`/login`, `/signup`, …)
+ * would ship scripts without it and the browser would refuse to run them.
+ */
+export const dynamic = "force-dynamic";
+
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html

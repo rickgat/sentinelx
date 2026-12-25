@@ -13,8 +13,7 @@
 //!   ([`connector::ConnectorError`]).
 //! * [`vanta`] — concrete Vanta REST connector calling
 //!   `https://api.vanta.com` with a bearer API key.
-//! * [`drata`] — placeholder connector — every method returns
-//!   [`connector::ConnectorError::Unimplemented`] for now.
+//! * [`drata`] — Drata public API v2, custom-connection records.
 //! * [`servicenow`] — concrete `ServiceNow` connector hitting
 //!   `/api/now/table/incident` with HTTP Basic auth.
 //! * [`registry`] — maps a tenant's configured [`connector::GrcKind`] onto
@@ -32,7 +31,7 @@
 //! * One GRC connection per tenant (enforced higher up — see the
 //!   `grc_connections` table in `sx-storage`).
 //! * Vanta is the production-shaped MVP connector; `ServiceNow` uses the
-//!   same client wiring; Drata is intentionally a stub.
+//!   same client wiring; Drata posts to the customer's own records URL.
 //! * Credentials handed to a connector are wrapped in
 //!   [`secrecy::SecretString`] / [`secrecy::SecretBox`] so the `Debug`
 //!   surface and tracing emissions never include them.

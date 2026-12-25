@@ -7,8 +7,8 @@ pub use crate::middleware::rate_limit::{RateLimitConfig, RateLimiterState};
 pub use crate::port::{
     AssetRepositoryPort, AuthenticateUserInput, AuthenticateUserPort, CalculateRiskPort,
     DiscoveryPortError, EngagementPortError, EngagementServicePort, FindingRepositoryPort,
-    KillSwitchPort, KillSwitchTrigger, LogoutPort, RefreshTokenPort, RiskPortError,
-    RunDiscoveryPort, TenantRepositoryPort, TenantSummaryView, ValidateTokenPort,
+    KillSwitchPort, KillSwitchState, KillSwitchTrigger, LogoutPort, RefreshTokenPort,
+    RiskPortError, RunDiscoveryPort, TenantRepositoryPort, TenantSummaryView, ValidateTokenPort,
 };
 pub use crate::router::{build_router, build_router_with_cors};
 pub use crate::server::serve;

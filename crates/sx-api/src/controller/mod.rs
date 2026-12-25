@@ -55,6 +55,7 @@ pub mod notifications;
 /// secret rotation.
 pub mod oidc_client;
 pub mod openapi;
+pub mod operator;
 pub mod pentest;
 pub mod plugins;
 pub mod predictive;
@@ -154,6 +155,29 @@ pub fn map_discovery(err: DiscoveryPortError) -> ApiError {
     }
 }
 
+/// Refuse to hand out authority the caller does not hold.
+///
+/// `admin:users` and `admin:roles` let an operator manage accounts, not make
+/// themselves (or anyone) an administrator. Ordinary grants may be passed on
+/// freely; administrative ones (`admin:*`, any wildcard, any `approve`) only
+/// by someone who already holds them.
+pub(crate) fn require_may_grant<'a>(
+    user: &crate::middleware::auth::AuthenticatedUser,
+    granted: impl IntoIterator<Item = &'a str>,
+) -> Result<(), crate::error::ApiError> {
+    for token in granted {
+        let Ok(p) = sx_iam::domain::Permission::parse(token) else {
+            continue; // Rejected with a proper message by the adapter.
+        };
+        let privileged = matches!(p.resource(), "*" | "admin" | "safety")
+            || matches!(p.action(), "*" | "approve");
+        if privileged && !user.claims.permissions.iter().any(|held| held.grants(&p)) {
+            return Err(crate::error::ApiError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
 /// Translate a [`Phase3PortError`] into the appropriate [`ApiError`].
 ///
 /// Shared by every Phase-3 controller (`bas`, `graph`, `report`,
@@ -165,6 +189,23 @@ pub fn map_phase3(err: Phase3PortError) -> ApiError {
         Phase3PortError::Invalid(m) => ApiError::Unprocessable(m),
         Phase3PortError::Dependency(m) => ApiError::Dependency(m),
         Phase3PortError::Internal(m) => ApiError::Internal(m),
+    }
+}
+
+/// Gate for requests that name a tenant in their body or query: only a
+/// platform operator (`admin:tenants`) may act on a tenant not their own.
+pub(crate) fn require_tenant(
+    user: &crate::middleware::auth::AuthenticatedUser,
+    tenant_id: &str,
+) -> Result<(), crate::error::ApiError> {
+    let operator = sx_iam::domain::Permission::new("admin", "tenants")
+        .map_err(|e| crate::error::ApiError::Internal(e.to_string()))?;
+    if tenant_id.eq_ignore_ascii_case(&user.claims.tenant_id)
+        || user.claims.permissions.iter().any(|p| p.grants(&operator))
+    {
+        Ok(())
+    } else {
+        Err(crate::error::ApiError::Forbidden)
     }
 }
 

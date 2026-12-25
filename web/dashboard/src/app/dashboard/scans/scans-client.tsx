@@ -57,6 +57,11 @@ export function ScansClient({
   const toast = useToast();
   const [target, setTarget] = React.useState("");
   const [engagementId, setEngagementId] = React.useState("");
+  // The backend refuses scans outside an active, in-window engagement.
+  const activeEngagements = React.useMemo(
+    () => engagements.filter((e) => e.status === "active"),
+    [engagements],
+  );
   const [submitting, setSubmitting] = React.useState(false);
   const [scans, setScans] = React.useState<ReadonlyArray<ScanRecord>>(initial);
   const [expandedId, setExpandedId] = React.useState<string | null>(
@@ -169,7 +174,7 @@ export function ScansClient({
               ) : null}
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="scan-engagement">Engagement (optional)</Label>
+              <Label htmlFor="scan-engagement">Engagement</Label>
               <select
                 id="scan-engagement"
                 value={engagementId}
@@ -177,9 +182,9 @@ export function ScansClient({
                 className="h-9 w-full rounded-sx border border-border bg-transparent px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
               >
                 <option value="" className="bg-card text-foreground">
-                  — None —
+                  Select an active engagement
                 </option>
-                {engagements.map((e) => (
+                {activeEngagements.map((e) => (
                   <option key={e.id} value={e.id} className="bg-card text-foreground">
                     {e.name}
                   </option>
@@ -192,7 +197,7 @@ export function ScansClient({
               ) : null}
             </div>
             <div className="md:col-span-2 flex justify-end">
-              <Button type="submit" disabled={submitting}>
+              <Button type="submit" disabled={submitting || engagementId.length === 0}>
                 {submitting ? "Scanning…" : "Run scan"}
               </Button>
             </div>

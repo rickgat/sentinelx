@@ -51,6 +51,8 @@ use sx_iam::IamError;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
+use crate::adapters::session_revoker::{refresh_key, SessionRevoker};
+
 /// Connection handle shared across every Redis-backed adapter.
 ///
 /// `redis::aio::ConnectionManager` already multiplexes commands over a single
@@ -72,13 +74,6 @@ const PUBSUB_CHANNEL: &str = "sentinelx:killswitch";
 
 /// Backoff applied before reconnecting a dropped pub/sub subscription.
 const PUBSUB_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
-
-/// 24-hour TTL applied to every `trip` write.
-///
-/// The kill-switch is operator-driven; surviving a 24-hour window across a
-/// process restart is the intended behaviour, while still bounding the blast
-/// radius of a forgotten manual trip.
-const KILL_SWITCH_TTL_SECS: u64 = 86_400;
 
 /// Bundle of Redis-backed adapter handles produced by [`build`].
 ///
@@ -285,9 +280,9 @@ impl KillSwitch for RedisKillSwitch {
         let key = scope_key(scope);
         let mut conn = self.manager.clone();
 
-        // SET key reason EX 86400 — idempotent and self-expiring.
+        // No expiry: a trip holds until two people release it.
         let _: redis::Value = conn
-            .set_ex(&key, reason.to_string(), KILL_SWITCH_TTL_SECS)
+            .set(&key, reason.to_string())
             .await
             .map_err(redis_to_engagement)?;
 
@@ -324,6 +319,15 @@ impl KillSwitch for RedisKillSwitch {
         // back to ourselves is best-effort.
         let _ = self.tx.send(event);
 
+        Ok(())
+    }
+
+    async fn reset(&self, scope: KillSwitchScope) -> Result<(), EngagementError> {
+        let mut conn = self.manager.clone();
+        let _: i64 = conn
+            .del(scope_key(scope))
+            .await
+            .map_err(redis_to_engagement)?;
         Ok(())
     }
 
@@ -698,17 +702,8 @@ mod tests {
     }
 }
 
-/// Redis-backed [`crate::adapters::iam::SessionRevoker`].
-///
-/// Each revoked access-token `jti` becomes a key `revoked_token:{jti}` with a
-/// TTL equal to the access-token lifetime — after that the token is expired
-/// anyway, so the key can safely lapse. Because Redis outlives the monolith
-/// process, revocations survive a restart (unlike the in-memory fallback).
-///
-/// `is_revoked` fails **open** (returns `false`) on a Redis error, logging a
-/// warning: a revocation cache being briefly unreachable must not reject
-/// every request (availability), and the token's own short TTL bounds the
-/// exposure. `revoke` surfaces the error so logout can report failure.
+/// Redis-backed [`SessionRevoker`]: shared across instances and durable
+/// across a monolith restart. Keys expire once no live token can carry the id.
 #[derive(Clone)]
 pub(crate) struct RedisSessionRevoker {
     manager: ConnectionManager,
@@ -724,34 +719,60 @@ impl std::fmt::Debug for RedisSessionRevoker {
 }
 
 impl RedisSessionRevoker {
+    /// `ttl_secs` must cover the refresh-token lifetime.
     pub(crate) fn new(manager: ConnectionManager, ttl_secs: u64) -> Self {
-        // Guard against a zero/absurd TTL; Redis SETEX needs a positive value.
-        let ttl_secs = ttl_secs.clamp(1, 7 * 24 * 60 * 60);
-        Self { manager, ttl_secs }
+        Self {
+            manager,
+            ttl_secs: ttl_secs.max(1),
+        }
     }
 
-    fn key(jti: &str) -> String {
-        format!("revoked_token:{jti}")
+    fn key(id: &str) -> String {
+        format!("revoked_token:{id}")
     }
 }
 
 #[async_trait]
-impl crate::adapters::iam::SessionRevoker for RedisSessionRevoker {
-    async fn revoke(&self, jti: &str) -> Result<(), sx_iam::IamError> {
+impl SessionRevoker for RedisSessionRevoker {
+    async fn revoke(&self, id: &str) -> Result<(), IamError> {
         let mut conn = self.manager.clone();
-        conn.set_ex::<_, _, ()>(Self::key(jti), "1", self.ttl_secs)
+        conn.set_ex::<_, _, ()>(Self::key(id), "1", self.ttl_secs)
             .await
-            .map_err(|e| sx_iam::IamError::internal(format!("redis revoke: {e}")))
+            .map_err(|e| IamError::internal(format!("redis revoke: {e}")))
     }
 
-    async fn is_revoked(&self, jti: &str) -> bool {
+    async fn any_revoked(&self, ids: &[&str]) -> Result<bool, IamError> {
         let mut conn = self.manager.clone();
-        match conn.exists::<_, bool>(Self::key(jti)).await {
-            Ok(present) => present,
-            Err(e) => {
-                warn!(target: "adapters.redis.revoker", error = %e, "revocation check failed; failing open");
-                false
-            }
+        let mut cmd = ::redis::cmd("EXISTS");
+        for id in ids {
+            cmd.arg(Self::key(id));
         }
+        let hits: i64 = cmd
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| IamError::internal(format!("redis revocation check: {e}")))?;
+        Ok(hits > 0)
+    }
+
+    async fn redeem_refresh(&self, jti: &str) -> Result<Option<i64>, IamError> {
+        let mut conn = self.manager.clone();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let key = Self::key(&refresh_key(jti));
+        let err = |e| IamError::internal(format!("redis refresh redemption: {e}"));
+        // SET NX is atomic: a non-nil reply means this call was the first use.
+        let recorded: Option<String> = ::redis::cmd("SET")
+            .arg(&key)
+            .arg(now)
+            .arg("NX")
+            .arg("EX")
+            .arg(self.ttl_secs)
+            .query_async(&mut conn)
+            .await
+            .map_err(err)?;
+        if recorded.is_some() {
+            return Ok(None);
+        }
+        let first: i64 = conn.get(&key).await.map_err(err)?;
+        Ok(Some(now.saturating_sub(first)))
     }
 }

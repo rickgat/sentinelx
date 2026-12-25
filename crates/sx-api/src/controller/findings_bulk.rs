@@ -61,11 +61,27 @@ pub async fn bulk_update(
     ValidatedJson(req): ValidatedJson<BulkUpdateFindingsRequest>,
 ) -> Result<Json<ApiResponse<BulkUpdateResponse>>, ApiError> {
     require_permission(&user, "findings:write")?;
+    let (ids, status, comment) = (req.ids.clone(), req.status.clone(), req.comment.clone());
     let resp = state
         .finding_bulk
         .bulk_update(&scope.tenant_id, req)
         .await
         .map_err(map_phase3)?;
+    for id in ids
+        .iter()
+        .filter(|id| !resp.errors.iter().any(|e| e.id == **id))
+    {
+        state
+            .audit_write
+            .finding_status_changed(
+                &scope.tenant_id,
+                &user.claims.sub,
+                id,
+                &status,
+                comment.as_deref(),
+            )
+            .await;
+    }
     Ok(Json(ApiResponse::ok(resp)))
 }
 
@@ -111,11 +127,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

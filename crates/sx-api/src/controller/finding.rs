@@ -5,11 +5,12 @@ use sx_iam::domain::Permission;
 use crate::controller::map_engagement;
 use crate::error::ApiError;
 use crate::extractor::json::ValidatedJson;
+use crate::listing::{find_findings, FindingFilter};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::AppState;
 use crate::view::envelope::ApiResponse;
 use crate::view::finding_view::{FindingView, UpdateFindingStatusView};
-use crate::view::pagination::{PageQuery, PageView};
+use crate::view::pagination::{FindingListQuery, PageQuery, PageView};
 
 /// Wildcard-aware permission gate (local copy — each controller owns its
 /// own so the authorization decision stays beside the handler it guards).
@@ -18,11 +19,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {
@@ -34,16 +31,31 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
 pub async fn list(
     State(state): State<AppState>,
     user: AuthenticatedUser,
-    Query(q): Query<PageQuery>,
+    Query(q): Query<FindingListQuery>,
 ) -> Result<Json<ApiResponse<PageView<FindingView>>>, ApiError> {
     // OpenAPI documents this endpoint as requiring `finding:read`.
     require_permission(&user, "finding:read")?;
-    let items = state
-        .findings
-        .list(&user.claims.tenant_id, q.offset(), q.limit())
-        .await
-        .map_err(map_engagement)?;
-    let page = PageView::new(items, q.offset(), q.limit());
+    let page = PageQuery {
+        offset: q.offset,
+        limit: q.limit,
+    };
+    let filter = FindingFilter::parse(
+        q.severity.as_deref(),
+        q.status.as_deref(),
+        q.engagement_id.as_deref(),
+    )
+    .map_err(map_engagement)?;
+    let items = find_findings(
+        state.findings.as_ref(),
+        state.assets.as_ref(),
+        &user.claims.tenant_id,
+        &filter,
+        page.offset(),
+        page.limit(),
+    )
+    .await
+    .map_err(map_engagement)?;
+    let page = PageView::new(items, page.offset(), page.limit());
     Ok(Json(ApiResponse::ok(page)))
 }
 
@@ -82,6 +94,16 @@ pub async fn update_status(
         )
         .await
         .map_err(map_engagement)?;
+    state
+        .audit_write
+        .finding_status_changed(
+            &user.claims.tenant_id,
+            &user.claims.sub,
+            &id,
+            &req.status,
+            req.comment.as_deref(),
+        )
+        .await;
     Ok(Json(ApiResponse::ok(f)))
 }
 

@@ -1,10 +1,9 @@
 import type { NextConfig } from "next";
 
 // Static CSP fallback for routes that the middleware matcher does NOT cover
-// (e.g. `/login`, `/api/auth/**`, `/_next/**`, static assets). The middleware
-// at `src/middleware.ts` runs only on `/dashboard/**` and `/v1/safety/**`
-// (see its `config.matcher`), and emits a per-request CSP with a nonce —
-// `'unsafe-inline'` is NOT present on `script-src` for those routes (LOW-003).
+// (`/api/auth/**`, `/_next/**`, static assets). Every HTML page goes through
+// `src/middleware.ts` (see its `config.matcher`), which emits a per-request
+// CSP with a nonce — `'unsafe-inline'` is NOT present on `script-src` (LOW-003).
 //
 // For the non-matched routes below, scripts are limited to `'self'` (Next's
 // own chunks). `'unsafe-inline'` is intentionally dropped from `script-src`

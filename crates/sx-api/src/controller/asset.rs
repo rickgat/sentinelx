@@ -4,11 +4,12 @@ use sx_iam::domain::Permission;
 
 use crate::controller::map_engagement;
 use crate::error::ApiError;
+use crate::listing::{find_assets, AssetFilter};
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::AppState;
 use crate::view::asset_view::AssetView;
 use crate::view::envelope::ApiResponse;
-use crate::view::pagination::{PageQuery, PageView};
+use crate::view::pagination::{AssetListQuery, PageQuery, PageView};
 
 /// Wildcard-aware permission gate (local copy — each controller owns its
 /// own so the authorization decision stays beside the handler it guards).
@@ -17,11 +18,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {
@@ -33,16 +30,29 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
 pub async fn list(
     State(state): State<AppState>,
     user: AuthenticatedUser,
-    Query(q): Query<PageQuery>,
+    Query(q): Query<AssetListQuery>,
 ) -> Result<Json<ApiResponse<PageView<AssetView>>>, ApiError> {
     // OpenAPI documents this endpoint as requiring `asset:read`.
     require_permission(&user, "asset:read")?;
-    let items = state
-        .assets
-        .list(&user.claims.tenant_id, q.offset(), q.limit())
-        .await
-        .map_err(map_engagement)?;
-    let page = PageView::new(items, q.offset(), q.limit());
+    let page = PageQuery {
+        offset: q.offset,
+        limit: q.limit,
+    };
+    let filter = AssetFilter {
+        kind: q.kind,
+        source: q.source,
+        engagement_id: q.engagement_id,
+    };
+    let items = find_assets(
+        state.assets.as_ref(),
+        &user.claims.tenant_id,
+        &filter,
+        page.offset(),
+        page.limit(),
+    )
+    .await
+    .map_err(map_engagement)?;
+    let page = PageView::new(items, page.offset(), page.limit());
     Ok(Json(ApiResponse::ok(page)))
 }
 

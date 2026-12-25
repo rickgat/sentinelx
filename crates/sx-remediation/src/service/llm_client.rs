@@ -33,10 +33,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use sx_config::AiCopilotConfig;
+use sx_config::{AiCopilotConfig, AiProvider};
 
 use crate::error::RemediationError;
 use crate::service::claude_client::RealClaudeClient;
+use crate::service::ollama_client::OllamaClient;
 use crate::service::USER_AGENT;
 
 /// Anthropic Messages endpoint.
@@ -283,7 +284,7 @@ impl LlmClient for DisabledLlmClient {
         _user_prompt: &str,
     ) -> Result<String, RemediationError> {
         Err(RemediationError::config(
-            "ai_copilot disabled: set ai_copilot.enabled = true and supply an api_key",
+            "ai_copilot disabled: set ai_copilot.enabled = true and configure a provider",
         ))
     }
 
@@ -295,8 +296,9 @@ impl LlmClient for DisabledLlmClient {
 /// Construct the appropriate [`LlmClient`] for the supplied AI copilot
 /// config.
 ///
-/// When `cfg.enabled` is `true`, returns a [`RealClaudeClient`] pointed at
-/// the public Anthropic Messages API. Otherwise returns the
+/// When `cfg.enabled` is `true`, returns the client for `cfg.provider`: a
+/// [`RealClaudeClient`] for `anthropic`, an [`OllamaClient`] for `ollama`.
+/// Otherwise returns the
 /// [`DisabledLlmClient`] stub, which fails every completion attempt with a
 /// [`RemediationError::Config`].
 ///
@@ -308,13 +310,21 @@ pub fn build(cfg: &AiCopilotConfig, http: reqwest::Client) -> Arc<dyn LlmClient>
     if !cfg.enabled {
         return Arc::new(DisabledLlmClient);
     }
-    match RealClaudeClient::new(http, cfg.clone()) {
-        Ok(c) => Arc::new(c),
+    let built: Result<Arc<dyn LlmClient>, RemediationError> = match cfg.provider {
+        AiProvider::Anthropic => {
+            RealClaudeClient::new(http, cfg.clone()).map(|c| Arc::new(c) as Arc<dyn LlmClient>)
+        }
+        AiProvider::Ollama => {
+            OllamaClient::new(http, cfg).map(|c| Arc::new(c) as Arc<dyn LlmClient>)
+        }
+    };
+    match built {
+        Ok(c) => c,
         Err(e) => {
             tracing::error!(
                 target: "sx_remediation::llm",
                 error = %e,
-                "failed to construct RealClaudeClient; falling back to disabled stub",
+                "failed to construct the LLM client; falling back to disabled stub",
             );
             Arc::new(DisabledLlmClient)
         }
@@ -431,7 +441,7 @@ mod tests {
             model: "claude-3-5-sonnet-latest".to_string(),
             max_tokens: 512,
             temperature: 0.2,
-            external_targets: Vec::new(),
+            ..AiCopilotConfig::default()
         }
     }
 
@@ -447,6 +457,19 @@ mod tests {
             RemediationError::Config(_) => {}
             other => panic!("expected Config error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn build_returns_ollama_for_ollama_provider() {
+        let cfg = AiCopilotConfig {
+            enabled: true,
+            provider: AiProvider::Ollama,
+            model: "qwen3.5:9b".to_string(),
+            ..AiCopilotConfig::default()
+        };
+        let arc = build(&cfg, reqwest::Client::new());
+        assert!(format!("{arc:?}").contains("OllamaClient"));
+        assert_eq!(arc.model_id(), "qwen3.5:9b");
     }
 
     #[test]

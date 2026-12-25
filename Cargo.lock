@@ -6482,12 +6482,15 @@ dependencies = [
  "thiserror 1.0.69",
  "time",
  "tokio",
+ "tokio-rustls",
  "tonic",
  "tonic-reflection",
  "tracing",
  "url",
  "uuid",
+ "webpki-roots 1.0.8",
  "wiremock",
+ "x509-parser 0.17.0",
 ]
 
 [[package]]

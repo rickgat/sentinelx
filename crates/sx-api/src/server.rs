@@ -215,6 +215,7 @@ mod tests {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
             shutdown_timeout: Duration::from_secs(1),
             request_timeout: Duration::from_secs(1),
+            long_request_timeout: Duration::from_secs(1),
             max_body_bytes: 4096,
             rate_limit: sx_config::schema::server::RateLimitConfig {
                 limit_per_minute: 60,
@@ -251,6 +252,7 @@ mod tests {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             shutdown_timeout: Duration::from_millis(50),
             request_timeout: Duration::from_secs(1),
+            long_request_timeout: Duration::from_secs(1),
             max_body_bytes: 4096,
             rate_limit: sx_config::schema::server::RateLimitConfig {
                 limit_per_minute: 60,

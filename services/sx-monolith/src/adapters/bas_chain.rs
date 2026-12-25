@@ -6,16 +6,16 @@
 //!
 //! ## Responsibilities
 //!
-//! - **Catalogue.** [`InMemoryBasChainAdapter::list_catalogue`] returns the
+//! - **Catalogue.** [`BasChainAdapter::list_catalogue`] returns the
 //!   three pre-canned chains shipped by [`sx_bas::prelude::canonical_chains`]
 //!   projected into the wire-shape [`LateralChainView`].
-//! - **Run start.** [`InMemoryBasChainAdapter::start_run`] resolves the
+//! - **Run start.** [`BasChainAdapter::start_run`] resolves the
 //!   chain id against the catalogue, builds a
 //!   [`ChainExecutionContext`] from the request, dispatches the
 //!   chain through the shared `RunSimulationUseCase`, persists the
 //!   resulting [`ChainRun`] into the per-tenant `bas_chain_runs`
 //!   in-memory table, and returns the view projection.
-//! - **Run lookup.** [`InMemoryBasChainAdapter::get_run`] looks up a
+//! - **Run lookup.** [`BasChainAdapter::get_run`] looks up a
 //!   recorded run by `(tenant_id, run_id)`. Cross-tenant reads surface
 //!   as [`Phase3PortError::NotFound`] — the row simply does not exist
 //!   from the calling tenant's perspective.
@@ -25,7 +25,7 @@
 //! Runs live in a `Mutex<Vec<(tenant_id, ChainRun)>>`. This mirrors the
 //! pattern used by [`crate::adapters::bas::InMemoryBasRunHistory`] — a
 //! Postgres-backed `bas_chain_runs` table will replace it in a follow-up
-//! commit. The cap of [`InMemoryBasChainAdapter::CAP`] entries keeps
+//! commit. The cap of [`BasChainAdapter::CAP`] entries keeps
 //! memory bounded for long-running processes; oldest entries are
 //! evicted first.
 //!
@@ -36,7 +36,7 @@
 //! itself stays quiet on the tracing channel and lets the BAS crate's
 //! `chain_executor` emit its per-step telemetry.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use sx_api::port::{BasChainPort, Phase3PortError};
@@ -48,29 +48,25 @@ use sx_bas::prelude::{
     canonical_chains, ChainExecutionContext, ChainExecutor, ChainRun, ChainRunStatus,
     ChainStepStatus, LateralChain,
 };
-use sx_core::value_object::ids::{EngagementId, TenantId};
 use time::{Duration, OffsetDateTime};
 
 use sx_bas::model::mode::AttackMode;
 
+use super::bas::EngagementGuard;
+use super::doc_store::{DocStore, Docs};
+
 /// In-memory `BasChainPort`. Bounded `Mutex<Vec<_>>` store with newest-first
 /// insertion ordering.
-pub(crate) struct InMemoryBasChainAdapter {
+pub(crate) struct BasChainAdapter {
     executor: ChainExecutor,
     catalogue: Vec<LateralChain>,
-    rows: Mutex<Vec<StoredRun>>,
+    guard: Arc<EngagementGuard>,
+    runs: Docs<ChainRunView>,
 }
 
-#[derive(Debug, Clone)]
-struct StoredRun {
-    tenant_id: String,
-    run: ChainRun,
-    engagement_id: String,
-}
-
-impl InMemoryBasChainAdapter {
+impl BasChainAdapter {
     /// Maximum number of recorded runs retained in memory.
-    pub(crate) const CAP: usize = 1000;
+    pub(crate) const CAP: u32 = 1000;
 
     /// Default per-step execution budget. Each chain step inherits this
     /// window so the safety pipeline's window-gate has a non-trivial
@@ -78,37 +74,26 @@ impl InMemoryBasChainAdapter {
     const STEP_BUDGET_SECS: i64 = 30;
 
     /// Construct a new adapter over a shared [`RunSimulationUseCase`].
-    pub(crate) fn new(use_case: Arc<RunSimulationUseCase>) -> Self {
+    pub(crate) fn new(
+        use_case: Arc<RunSimulationUseCase>,
+        guard: Arc<EngagementGuard>,
+        docs: Arc<dyn DocStore>,
+    ) -> Self {
         Self {
             executor: ChainExecutor::new(use_case),
             catalogue: canonical_chains(),
-            rows: Mutex::new(Vec::new()),
+            guard,
+            runs: Docs::new(docs, "bas_chain_run", Self::CAP),
         }
     }
 
     fn lookup(&self, chain_id: &str) -> Option<LateralChain> {
         self.catalogue.iter().find(|c| c.id == chain_id).cloned()
     }
-
-    fn insert(&self, tenant_id: String, engagement_id: String, run: ChainRun) {
-        if let Ok(mut guard) = self.rows.lock() {
-            guard.insert(
-                0,
-                StoredRun {
-                    tenant_id,
-                    run,
-                    engagement_id,
-                },
-            );
-            if guard.len() > Self::CAP {
-                guard.truncate(Self::CAP);
-            }
-        }
-    }
 }
 
 #[async_trait]
-impl BasChainPort for InMemoryBasChainAdapter {
+impl BasChainPort for BasChainAdapter {
     async fn list_catalogue(&self) -> Result<Vec<LateralChainView>, Phase3PortError> {
         Ok(self.catalogue.iter().map(chain_to_view).collect())
     }
@@ -123,17 +108,14 @@ impl BasChainPort for InMemoryBasChainAdapter {
             return Err(Phase3PortError::NotFound);
         };
 
-        let tenant = tenant_id
-            .parse::<TenantId>()
-            .map_err(|e| Phase3PortError::Invalid(format!("tenant_id: {e}")))?;
-        let engagement = req
-            .engagement_id
-            .parse::<EngagementId>()
-            .map_err(|e| Phase3PortError::Invalid(format!("engagement_id: {e}")))?;
         let mode: AttackMode = req
             .mode
             .parse()
             .map_err(|e| Phase3PortError::Invalid(format!("mode: {e}")))?;
+        let (tenant, engagement) = self
+            .guard
+            .authorize(&tenant_id, &req.engagement_id, mode)
+            .await?;
 
         let now = OffsetDateTime::now_utc();
         let ctx = ChainExecutionContext {
@@ -154,7 +136,7 @@ impl BasChainPort for InMemoryBasChainAdapter {
         // Project to the wire shape first because we hand ownership of the
         // run to the in-memory store below.
         let view = run_to_view(&run, &req.engagement_id);
-        self.insert(tenant_id, req.engagement_id, run);
+        self.runs.put(&tenant_id, &view.run_id, &view).await?;
         Ok(view)
     }
 
@@ -163,15 +145,10 @@ impl BasChainPort for InMemoryBasChainAdapter {
         tenant_id: &str,
         run_id: &str,
     ) -> Result<ChainRunView, Phase3PortError> {
-        let guard = self
-            .rows
-            .lock()
-            .map_err(|_| Phase3PortError::Internal("bas_chain rows poisoned".into()))?;
-        let stored = guard
-            .iter()
-            .find(|r| r.tenant_id == tenant_id && r.run.run_id == run_id)
-            .ok_or(Phase3PortError::NotFound)?;
-        Ok(run_to_view(&stored.run, &stored.engagement_id))
+        self.runs
+            .get(tenant_id, run_id)
+            .await?
+            .ok_or(Phase3PortError::NotFound)
     }
 }
 
@@ -236,7 +213,7 @@ fn run_to_view(run: &ChainRun, engagement_id: &str) -> ChainRunView {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
-    use super::{run_to_view, status_str, step_status_str, InMemoryBasChainAdapter};
+    use super::{run_to_view, status_str, step_status_str, BasChainAdapter};
     use async_trait::async_trait;
     use std::sync::Arc;
     use sx_api::port::BasChainPort;
@@ -317,9 +294,35 @@ mod tests {
         "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned()
     }
 
+    /// An adapter whose tenant owns the engagement from [`engagement_uuid`].
+    fn adapter() -> BasChainAdapter {
+        use sx_engagement::model::{Engagement, ScanIntensity, ScopeTarget, TimeWindow};
+        let now = time::OffsetDateTime::now_utc();
+        let engagements = crate::adapters::engagement::InMemoryEngagementRepository::default();
+        engagements.seed_one(
+            Engagement::new_draft(
+                engagement_uuid().parse().unwrap(),
+                tenant_uuid().parse().unwrap(),
+                "chain",
+                vec![ScopeTarget::Domain("example.com".into())],
+                TimeWindow::new(now, now + time::Duration::hours(1)).unwrap(),
+                ScanIntensity::SafeInteractive,
+                now,
+            )
+            .unwrap(),
+        );
+        BasChainAdapter::new(
+            build_use_case_with_mocked_chain_techniques(),
+            Arc::new(crate::adapters::bas::EngagementGuard::new(Arc::new(
+                engagements,
+            ))),
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        )
+    }
+
     #[tokio::test]
     async fn list_catalogue_returns_three_chains() {
-        let adapter = InMemoryBasChainAdapter::new(build_use_case_with_mocked_chain_techniques());
+        let adapter = adapter();
         let items = adapter.list_catalogue().await.unwrap();
         assert_eq!(items.len(), 3);
         let ids: Vec<&str> = items.iter().map(|c| c.id.as_str()).collect();
@@ -330,7 +333,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_run_records_per_step_evidence_and_round_trips_via_get_run() {
-        let adapter = InMemoryBasChainAdapter::new(build_use_case_with_mocked_chain_techniques());
+        let adapter = adapter();
         let req = StartChainRunRequest {
             engagement_id: engagement_uuid(),
             mode: "theoretical".to_owned(),
@@ -357,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_chain_id_returns_not_found() {
-        let adapter = InMemoryBasChainAdapter::new(build_use_case_with_mocked_chain_techniques());
+        let adapter = adapter();
         let req = StartChainRunRequest {
             engagement_id: engagement_uuid(),
             mode: "theoretical".to_owned(),
@@ -372,7 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn cross_tenant_get_run_is_not_found() {
-        let adapter = InMemoryBasChainAdapter::new(build_use_case_with_mocked_chain_techniques());
+        let adapter = adapter();
         let req = StartChainRunRequest {
             engagement_id: engagement_uuid(),
             mode: "theoretical".to_owned(),
@@ -392,8 +395,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn engagement_must_be_ours_and_active_beyond_theoretical() {
+        let adapter = adapter();
+        let start = |tenant: &str, mode: &str| {
+            adapter.start_run(
+                tenant.to_owned(),
+                "ransomware_style_v1".to_owned(),
+                StartChainRunRequest {
+                    engagement_id: engagement_uuid(),
+                    mode: mode.to_owned(),
+                    note: None,
+                },
+            )
+        };
+        let err = start("99999999-9999-9999-9999-999999999999", "theoretical")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, sx_api::port::Phase3PortError::NotFound));
+        // The fixture is still a draft.
+        let err = start(&tenant_uuid(), "safe_interactive").await.unwrap_err();
+        assert!(matches!(err, sx_api::port::Phase3PortError::Invalid(m) if m.contains("active")));
+    }
+
+    #[tokio::test]
     async fn bad_engagement_id_is_invalid() {
-        let adapter = InMemoryBasChainAdapter::new(build_use_case_with_mocked_chain_techniques());
+        let adapter = adapter();
         let req = StartChainRunRequest {
             engagement_id: "not-a-uuid".to_owned(),
             mode: "theoretical".to_owned(),

@@ -9,10 +9,11 @@
 # new bare-id JSON-detail route (gap c closed).
 #
 # Usage:
-#   API=http://localhost:8080 TOKEN="bearer-jwt" ./qc_scan_simulation.sh
+#   API=http://localhost:8080 TOKEN="bearer-jwt" ENGAGEMENT_ID="uuid" ./qc_scan_simulation.sh
 #
 # Pre-requisites: `curl`, `jq`. The bearer must carry `scans:run` +
-# `scans:read` permissions.
+# `scans:read` permissions. ENGAGEMENT_ID must name an active, in-window
+# engagement whose scope covers example.com and 10.0.0.1.
 
 set -euo pipefail
 
@@ -21,6 +22,12 @@ TOKEN="${TOKEN:-}"
 
 if [[ -z "${TOKEN}" ]]; then
     echo "TOKEN env var is required (Bearer JWT with scans:run + scans:read)"
+    exit 2
+fi
+
+ENGAGEMENT_ID="${ENGAGEMENT_ID:-}"
+if [[ -z "${ENGAGEMENT_ID}" ]]; then
+    echo "ENGAGEMENT_ID env var is required (active engagement covering the positive-control targets)"
     exit 2
 fi
 
@@ -54,7 +61,7 @@ expect_status() {
 # ---------------------------------------------------------------------------
 hdr "step 1: positive control"
 expect_status "scan public host" 200 POST /v1/scans/http-headers \
-    '{"target":"https://example.com"}'
+    "{\"target\":\"https://example.com\",\"engagement_id\":\"${ENGAGEMENT_ID}\"}"
 
 # ---------------------------------------------------------------------------
 # Step 2 — list endpoint surfaces the just-completed scan.
@@ -70,7 +77,7 @@ hdr "step 3: RFC 1918 (allowed)"
 # record because the host is unreachable from the runner, but it must NOT
 # 400 — RFC 1918 IS a legitimate scan target.
 expect_status "scan rfc1918 host" 200 POST /v1/scans/http-headers \
-    '{"target":"http://10.0.0.1"}'
+    "{\"target\":\"http://10.0.0.1\",\"engagement_id\":\"${ENGAGEMENT_ID}\"}"
 
 # ---------------------------------------------------------------------------
 # Step 4 — SSRF guard (QC-SCAN-2026-06-25 fixes a + b).
@@ -86,19 +93,19 @@ expect_status "scan rfc1918 host" 200 POST /v1/scans/http-headers \
 # ---------------------------------------------------------------------------
 hdr "step 4: SSRF guard (QC-SCAN-2026-06-25 closes a + b)"
 expect_status "reject file:// scheme"          400 POST /v1/scans/http-headers \
-    '{"target":"file:///etc/passwd"}'
+    "{\"target\":\"file:///etc/passwd\",\"engagement_id\":\"${ENGAGEMENT_ID}\"}"
 expect_status "reject gopher:// scheme"        400 POST /v1/scans/http-headers \
-    '{"target":"gopher://anything"}'
+    "{\"target\":\"gopher://anything\",\"engagement_id\":\"${ENGAGEMENT_ID}\"}"
 expect_status "reject loopback ipv4"           400 POST /v1/scans/http-headers \
-    '{"target":"http://127.0.0.1:8080"}'
+    "{\"target\":\"http://127.0.0.1:8080\",\"engagement_id\":\"${ENGAGEMENT_ID}\"}"
 expect_status "reject loopback ipv6"           400 POST /v1/scans/http-headers \
-    '{"target":"http://[::1]"}'
+    "{\"target\":\"http://[::1]\",\"engagement_id\":\"${ENGAGEMENT_ID}\"}"
 expect_status "reject localhost (DNS-resolved loopback)" 400 POST /v1/scans/http-headers \
-    '{"target":"http://localhost"}'
+    "{\"target\":\"http://localhost\",\"engagement_id\":\"${ENGAGEMENT_ID}\"}"
 expect_status "reject AWS metadata IP"         400 POST /v1/scans/http-headers \
-    '{"target":"http://169.254.169.254/latest/meta-data/iam"}'
+    "{\"target\":\"http://169.254.169.254/latest/meta-data/iam\",\"engagement_id\":\"${ENGAGEMENT_ID}\"}"
 expect_status "reject link-local non-metadata" 400 POST /v1/scans/http-headers \
-    '{"target":"http://169.254.0.1"}'
+    "{\"target\":\"http://169.254.0.1\",\"engagement_id\":\"${ENGAGEMENT_ID}\"}"
 
 # ---------------------------------------------------------------------------
 # Step 5 — JSON scan-detail route (QC-SCAN-2026-06-25 fix c).

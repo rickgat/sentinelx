@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { apiGet, ApiError } from "@/lib/api-client";
+import { apiGet, apiGetAll, ApiError } from "@/lib/api-client";
 import { getAccessToken } from "@/lib/server-fetch";
 import type { Asset, Engagement, Finding, Page } from "@/lib/types";
 import type { BasRunHistoryItem } from "../bas/bas-client";
@@ -49,8 +49,8 @@ export default async function AnalyticsPage() {
     basRunsResult,
   ] = await Promise.allSettled([
     apiGet<Page<Engagement>>("/v1/engagements?limit=200", token),
-    apiGet<Page<Finding>>("/v1/findings?limit=500", token),
-    apiGet<Page<Asset>>("/v1/assets?limit=500", token),
+    apiGetAll<Finding>("/v1/findings", token),
+    apiGetAll<Asset>("/v1/assets", token),
     apiGet<ScanBody>("/v1/scans?limit=200", token),
     apiGet<BasRunBody>("/v1/bas/runs?limit=200", token),
   ]);
@@ -58,9 +58,9 @@ export default async function AnalyticsPage() {
   const engagements: Engagement[] =
     engagementsResult.status === "fulfilled" ? engagementsResult.value.items : [];
   const findings: Finding[] =
-    findingsResult.status === "fulfilled" ? findingsResult.value.items : [];
+    findingsResult.status === "fulfilled" ? findingsResult.value : [];
   const assets: Asset[] =
-    assetsResult.status === "fulfilled" ? assetsResult.value.items : [];
+    assetsResult.status === "fulfilled" ? assetsResult.value : [];
   const scans: ScanRecord[] =
     scansResult.status === "fulfilled" ? scansResult.value.items : [];
   const basRuns: BasRunHistoryItem[] =

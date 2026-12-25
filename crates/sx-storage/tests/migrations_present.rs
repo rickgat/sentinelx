@@ -788,3 +788,29 @@ fn ueba_anomalies_migration_declares_required_columns_and_severity_check() {
         );
     }
 }
+
+/// Tables added for state that used to live in process memory. Rows are per
+/// tenant, so each must be covered by forced row-level security.
+#[test]
+fn durable_state_tables_are_tenant_isolated() {
+    for (table, sql) in [
+        (
+            "tenant_documents",
+            include_str!("../migrations/20271136000000__create_tenant_documents.sql"),
+        ),
+        (
+            "log_events",
+            include_str!("../migrations/20271139000000__create_log_events.sql"),
+        ),
+    ] {
+        let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        for clause in [
+            format!("CREATE TABLE {table}"),
+            format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
+            format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"),
+            "tenant_id = app_current_tenant()".to_owned(),
+        ] {
+            assert!(sql.contains(&clause), "{table}: missing {clause}");
+        }
+    }
+}

@@ -50,7 +50,7 @@
 //! compatible with the surrounding `reqwest` + `tokio` runtime each
 //! caller already lives in.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use thiserror::Error;
 use url::Url;
@@ -138,36 +138,42 @@ const CLOUD_METADATA_IPS: &[IpAddr] = &[
 /// a blocking-thread hop. The pure-validation branches (malformed
 /// scheme, IP literal) complete without ever yielding.
 pub async fn validate_scan_target(raw: &str) -> Result<Url, ScanTargetError> {
+    resolve_scan_target(raw).await.map(|(url, _)| url)
+}
+
+/// Like [`validate_scan_target`], and also returns the addresses that were
+/// checked. Connect to exactly these: resolving the name again would let a
+/// hostile DNS server answer differently the second time.
+///
+/// # Errors
+///
+/// Same as [`validate_scan_target`].
+pub async fn resolve_scan_target(raw: &str) -> Result<(Url, Vec<SocketAddr>), ScanTargetError> {
     let parsed = parse_with_https_fallback(raw)?;
     enforce_scheme(&parsed)?;
 
     let host = parsed
         .host_str()
         .ok_or_else(|| ScanTargetError::Malformed(format!("`{raw}` has no host component")))?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
 
     // IP literal? Skip DNS, check the literal directly.
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         enforce_ip_policy(ip)?;
-        return Ok(parsed);
+        return Ok((parsed, vec![SocketAddr::new(ip, port)]));
     }
 
-    // Hostname → DNS resolution. We need at least one returned address;
-    // we then validate EVERY address (an attacker controlling DNS could
-    // round-robin a benign + malicious answer to bypass first-hit checks).
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let lookup_target = format!("{host}:{port}");
-    let mut iter = tokio::net::lookup_host(&lookup_target)
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|_| ScanTargetError::UnresolvableHost(host.to_owned()))?;
-
-    let first = iter
-        .next()
-        .ok_or_else(|| ScanTargetError::UnresolvableHost(host.to_owned()))?;
-    enforce_ip_policy(first.ip())?;
-    for socket in iter {
-        enforce_ip_policy(socket.ip())?;
+        .map_err(|_| ScanTargetError::UnresolvableHost(host.to_owned()))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ScanTargetError::UnresolvableHost(host.to_owned()));
     }
-    Ok(parsed)
+    for addr in &addrs {
+        enforce_ip_policy(addr.ip())?;
+    }
+    Ok((parsed, addrs))
 }
 
 /// Parse `raw` directly; on failure retry with an `https://` prefix
@@ -201,10 +207,13 @@ fn enforce_scheme(url: &Url) -> Result<(), ScanTargetError> {
 /// `169.254.169.254` matches both — the explicit variant gives the
 /// audit log a sharper signal.
 fn enforce_ip_policy(ip: IpAddr) -> Result<(), ScanTargetError> {
+    // `::ffff:127.0.0.1` reaches the same host as `127.0.0.1`.
+    let ip = ip.to_canonical();
     if CLOUD_METADATA_IPS.contains(&ip) {
         return Err(ScanTargetError::CloudMetadata(ip));
     }
-    if ip.is_loopback() {
+    // `0.0.0.0` / `::` connect to the local host.
+    if ip.is_loopback() || ip.is_unspecified() {
         return Err(ScanTargetError::Loopback);
     }
     if is_link_local(ip) {
@@ -372,5 +381,19 @@ mod tests {
         assert!(!is_link_local(IpAddr::V4("10.0.0.1".parse().unwrap())));
         assert!(is_link_local(IpAddr::V6("fe80::1".parse().unwrap())));
         assert!(!is_link_local(IpAddr::V6("2001:db8::1".parse().unwrap())));
+    }
+
+    #[tokio::test]
+    async fn rejects_other_spellings_of_the_local_host() {
+        for raw in [
+            "http://0.0.0.0/",
+            "http://[::]/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://2130706433/",
+        ] {
+            assert!(validate_scan_target(raw).await.is_err(), "{raw}");
+        }
     }
 }

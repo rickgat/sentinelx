@@ -70,6 +70,7 @@ each script's header.
 | `SX_ADMIN_PASSWORD` | `sentinelx-admin-pw` | seed password (per dev YAML §10) |
 | `SX_TENANT_ID` | `01010101-0101-0101-0101-010101010101` | seed tenant id |
 | `SX_SCAN_TARGET` | `https://httpbin.org/response-headers?HSTS=missing` | URL the http-headers scanner probes |
+| `SX_ENGAGEMENT_ID` | none (required by `scan_flow.js`) | Active, in-window engagement whose scope covers `SX_SCAN_TARGET` |
 | `K6_VUS` | per-script default | concurrent virtual users |
 | `K6_DURATION` | per-script default | total run duration |
 

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::ast::HuntQuery;
 use crate::compile::CompiledQuery;
 use crate::error::ExecError;
 
@@ -29,7 +30,12 @@ pub trait HuntExecutor: Send + Sync {
     /// * Cap the response size (the compiler already injects a `LIMIT`,
     ///   but defence in depth is recommended).
     /// * Surface transport / backend failures as [`ExecError`].
-    async fn run(&self, query: &CompiledQuery) -> Result<Vec<RowMap>, ExecError>;
+    async fn run(
+        &self,
+        tenant_id: &str,
+        ast: &HuntQuery,
+        query: &CompiledQuery,
+    ) -> Result<Vec<RowMap>, ExecError>;
 }
 
 /// In-memory executor for tests. Returns the rows it was constructed with
@@ -65,7 +71,12 @@ impl NullExecutor {
 
 #[async_trait]
 impl HuntExecutor for NullExecutor {
-    async fn run(&self, query: &CompiledQuery) -> Result<Vec<RowMap>, ExecError> {
+    async fn run(
+        &self,
+        _tenant_id: &str,
+        _ast: &HuntQuery,
+        query: &CompiledQuery,
+    ) -> Result<Vec<RowMap>, ExecError> {
         let mut h = self.history.lock().await;
         h.push(query.clone());
         Ok(self.rows.clone())
@@ -88,21 +99,20 @@ mod tests {
     use crate::ast::{HuntQuery, Source};
     use crate::compile::compile;
 
-    fn fake_query() -> CompiledQuery {
+    async fn run(exec: &NullExecutor) -> Vec<RowMap> {
         let q = HuntQuery {
             source: Source {
                 name: "events_raw".into(),
             },
             stages: Vec::new(),
         };
-        compile(&q, "t").unwrap()
+        exec.run("t", &q, &compile(&q, "t").unwrap()).await.unwrap()
     }
 
     #[tokio::test]
     async fn null_executor_records_calls() {
         let exec = NullExecutor::new();
-        let q = fake_query();
-        let rows = exec.run(&q).await.unwrap();
+        let rows = run(&exec).await;
         assert!(rows.is_empty());
         let hist = exec.history().await;
         assert_eq!(hist.len(), 1);
@@ -117,8 +127,7 @@ mod tests {
             serde_json::Value::String("alice".into()),
         );
         let exec = NullExecutor::with_rows(vec![row.clone()]);
-        let q = fake_query();
-        let rows = exec.run(&q).await.unwrap();
+        let rows = run(&exec).await;
         assert_eq!(rows, vec![row]);
     }
 }

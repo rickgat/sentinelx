@@ -67,6 +67,11 @@ impl ScopeTarget {
             (Self::IpV4(a), Self::IpV4(b)) => a == b,
             (Self::IpV6(a), Self::IpV6(b)) => a == b,
 
+            // Engagements saved before addresses had their own variant hold
+            // them as domains.
+            (Self::Domain(scope), Self::IpV4(ip)) => scope.trim().parse() == Ok(*ip),
+            (Self::Domain(scope), Self::IpV6(ip)) => scope.trim().parse() == Ok(*ip),
+
             // Domain matching: exact or single wildcard.
             (Self::Domain(scope), Self::Domain(target)) => domain_matches(scope, target),
 
@@ -302,6 +307,15 @@ mod tests {
         let scope = ScopeTarget::Domain("example.com".into());
         let target = ScopeTarget::Domain("example.com".into());
         assert!(scope.matches(&target));
+    }
+
+    #[test]
+    fn address_saved_as_domain_matches_only_itself() {
+        let scope = ScopeTarget::Domain("10.0.0.5".into());
+        assert!(scope.matches(&ScopeTarget::IpV4("10.0.0.5".parse().unwrap())));
+        assert!(!scope.matches(&ScopeTarget::IpV4("10.0.0.6".parse().unwrap())));
+        let host = ScopeTarget::Domain("example.com".into());
+        assert!(!host.matches(&ScopeTarget::IpV4("10.0.0.5".parse().unwrap())));
     }
 
     #[test]

@@ -39,7 +39,7 @@ impl RbacEngine {
         let Ok(needed) = Permission::parse(required) else {
             return false;
         };
-        claims.permissions.iter().any(|held| matches(held, &needed))
+        claims.permissions.iter().any(|held| held.grants(&needed))
     }
 
     /// Return `Ok(())` if `claims` grants `required`, else
@@ -56,26 +56,6 @@ impl RbacEngine {
             Err(IamError::forbidden(required))
         }
     }
-}
-
-/// Does a *held* permission grant a *needed* permission?
-fn matches(held: &Permission, needed: &Permission) -> bool {
-    half_matches(held.resource(), needed.resource()) && half_matches(held.action(), needed.action())
-}
-
-/// A single half (resource or action) matches under wildcard rules.
-fn half_matches(held: &str, needed: &str) -> bool {
-    // The held side may be a wildcard.
-    if held == "*" {
-        return true;
-    }
-    // The needed side being a wildcard means the caller is asking
-    // "do I hold anything in this slot?" — only an exact `*` held grants
-    // that, which the branch above already returned.
-    if needed == "*" {
-        return false;
-    }
-    held == needed
 }
 
 #[cfg(test)]

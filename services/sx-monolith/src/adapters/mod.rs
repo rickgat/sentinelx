@@ -35,6 +35,7 @@ pub(crate) mod asset_write;
 pub(crate) mod audit_anchor;
 pub(crate) mod audit_break_observer;
 pub(crate) mod audit_query;
+pub(crate) mod audit_write;
 pub(crate) mod autonomy;
 pub(crate) mod bas;
 pub(crate) mod bas_chain;
@@ -45,21 +46,25 @@ pub(crate) mod bugbounty;
 pub(crate) mod chain_verifier;
 pub(crate) mod cloud;
 pub(crate) mod cloud_drift;
+pub(crate) mod code_scan;
 pub(crate) mod collab;
 pub(crate) mod compliance;
 pub(crate) mod compliance_evidence;
 pub(crate) mod comprehensive_report;
-pub(crate) mod continuous_sim;
 pub(crate) mod copilot;
 pub(crate) mod copilot_approval;
 pub(crate) mod copilot_audit_sink;
+pub(crate) mod copilot_context;
 pub(crate) mod customer_auth;
 pub(crate) mod cve;
 pub(crate) mod device_registry;
 pub(crate) mod device_trust;
 pub(crate) mod discovery;
 pub(crate) mod dlp;
+pub(crate) mod doc_store;
+pub(crate) mod domain_verification;
 pub(crate) mod drift_job;
+pub(crate) mod durable;
 pub(crate) mod engagement;
 pub(crate) mod engagement_clone;
 pub(crate) mod engagement_repo;
@@ -83,12 +88,14 @@ pub(crate) mod ir;
 pub(crate) mod k8s_admission;
 pub(crate) mod log_ingest;
 pub(crate) mod logout;
+pub(crate) mod mailer;
 pub(crate) mod mfa;
 pub(crate) mod ml;
 pub(crate) mod oidc;
 /// MED-004 — OAuth2 `client_credentials` + `client_secret_jwt` token
 /// endpoint, admin secret rotation, and JWKS publication adapters.
 pub(crate) mod oidc_client;
+pub(crate) mod operator;
 pub(crate) mod pentest;
 pub(crate) mod pentest_repo;
 pub(crate) mod phase3;
@@ -118,6 +125,7 @@ pub(crate) mod secret_cipher;
 pub(crate) mod secrets;
 pub(crate) mod secrets_admin;
 pub(crate) mod seed;
+pub(crate) mod session_revoker;
 pub(crate) mod soar;
 pub(crate) mod soc;
 pub(crate) mod tenant_write;
@@ -216,25 +224,31 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     } else {
         Arc::new(iam::MonolithUserRepo::in_memory())
     };
-    // Session revoker (revoked/logged-out JWT jtis). Redis-backed so
-    // revocations survive a monolith restart and are shared across
-    // instances; in-memory single-process fallback when redis is disabled.
-    // TTL = access-token lifetime (after which the token is expired anyway).
-    let session_revoker: Arc<dyn iam::SessionRevoker> = if let Some(rb) = redis_bundle.as_ref() {
-        Arc::new(redis::RedisSessionRevoker::new(
-            rb.manager.clone(),
-            iam_runtime.jwt.access_ttl.as_secs(),
-        ))
-    } else {
-        Arc::new(iam::InMemorySessionRevoker::default())
-    };
+    // Session revoker (logged-out sessions, redeemed refresh tokens). Redis
+    // or Postgres keep it across restarts and instances; in-memory is the
+    // single-process fallback. TTL = refresh-token lifetime, the longest any
+    // token of a revoked session could still be presented.
+    let session_revoker: Arc<dyn session_revoker::SessionRevoker> =
+        if let Some(rb) = redis_bundle.as_ref() {
+            Arc::new(redis::RedisSessionRevoker::new(
+                rb.manager.clone(),
+                iam_runtime.jwt.refresh_ttl.as_secs(),
+            ))
+        } else if let Some(pg) = postgres_bundle.as_ref() {
+            Arc::new(session_revoker::PgSessionRevoker::new(
+                pg.pool.clone(),
+                iam_runtime.jwt.refresh_ttl.as_secs(),
+            ))
+        } else {
+            Arc::new(session_revoker::InMemorySessionRevoker::default())
+        };
     let iam_bundle = iam::build(
         &iam_runtime,
         session_ttl,
         external_tracker,
         Some(&settings.bootstrap),
         Arc::clone(&user_repo),
-        session_revoker,
+        Arc::clone(&session_revoker),
     )?;
 
     // Durable engagement aggregate store when the database is enabled
@@ -270,6 +284,14 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
             .as_ref()
             .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
     );
+    // Durable per-tenant JSON records (scan and BAS history, schedules, ...).
+    let docs: Arc<dyn doc_store::DocStore> = match postgres_bundle.as_ref() {
+        Some(pg) => Arc::new(doc_store::PgDocStore::new(
+            pg.pool.clone(),
+            settings.database.statement_timeout_ms,
+        )),
+        None => Arc::new(doc_store::MemoryDocStore::default()),
+    };
     // Activation approval thresholds come from the operator's
     // `engagement` config (floor of 2 for active_exploit / red_team).
     let activation_gate = engagement::ActivationGate::from_config(&settings.engagement);
@@ -280,7 +302,12 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         engagement::EngagementAudit::new(Some(Arc::new(
             sx_audit::prelude::RecordAuditEventUseCase::new(Arc::clone(&audit_query_bundle.sink)),
         ))),
-    );
+        Arc::new(domain_verification::DomainVerifier::from_config(
+            &settings.engagement.domain_verification,
+        )?),
+        Arc::clone(&docs),
+    )
+    .await?;
 
     // --- Engagement clone adapter ---------------------------------------
     // Shares the same in-memory engagement repository handle the service
@@ -323,13 +350,22 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
                 Some(handles),
             )
         };
+    let cipher: Arc<dyn sx_webhooks::signing::secret_cipher::SecretCipher> =
+        Arc::new(secret_cipher::LocalSecretCipher::from_signing_key(
+            secrecy::ExposeSecret::expose_secret(&settings.jwt.signing_key).as_bytes(),
+        ));
+    // Integration credentials and webhook keys, sealed at rest.
+    let sealed_secrets: Arc<dyn sx_secrets::SecretsProvider> = Arc::new(
+        durable::SealedSecrets::new(Arc::clone(&docs), Arc::clone(&cipher)),
+    );
+    let mailer = mailer::build(&settings.smtp)?;
 
     // --- P1-011: remediation outcomes (MTTR + regression) ---------------
     //
     // Decorate the finding repository *before* any downstream adapter
     // takes a clone so every writer's status transition flows through
     // the outcome observer hook. Reads stay pass-through.
-    let outcomes_bundle = remediation_outcomes::build(Arc::clone(&findings));
+    let outcomes_bundle = remediation_outcomes::build(Arc::clone(&findings), Arc::clone(&docs));
     let findings: Arc<dyn sx_api::port::FindingRepositoryPort> =
         Arc::clone(&outcomes_bundle.findings_observed);
     let remediation_outcomes_port = Arc::clone(&outcomes_bundle.port);
@@ -365,6 +401,50 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         sx_core::value_object::severity::Severity::Critical,
     );
 
+    // --- SOAR ------------------------------------------------------------
+    //
+    // Built here so workflows see every finding stored from now on. Webhook
+    // signing keys are shared with the rotation job and admin route below;
+    // `run_remediation_play` opens incidents in the IR service.
+    let ir_bundle = ir::build(
+        postgres_bundle
+            .as_ref()
+            .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
+    );
+    let webhook_rotator = {
+        use sx_webhooks::{InMemorySigningKeyStore, WebhookKeyRotator};
+
+        let recorder =
+            sx_audit::prelude::RecordAuditEventUseCase::new(Arc::clone(&audit_query_bundle.sink));
+        let audit = Arc::new(webhooks_admin::RotationAuditChainSink::new(Arc::new(
+            recorder,
+        )));
+        let cipher = Arc::new(secret_cipher::AcceptsPlaintext(Arc::clone(&cipher)));
+        if let Some(pg) = postgres_bundle.as_ref() {
+            sx_storage::repository::webhook_signing_keys::build_pg_rotator(
+                pg.pool.clone(),
+                settings.database.statement_timeout_ms,
+                cipher,
+                audit,
+            )
+        } else {
+            WebhookKeyRotator::new(Arc::new(InMemorySigningKeyStore::new()), cipher, audit)
+        }
+    };
+    let soar_bundle = soar::build(
+        soar::SoarActions {
+            signer: webhook_rotator.clone(),
+            incidents: Arc::clone(&ir_bundle.port),
+        },
+        Some(Arc::new(sx_audit::prelude::RecordAuditEventUseCase::new(
+            Arc::clone(&audit_query_bundle.sink),
+        ))),
+        postgres_bundle
+            .as_ref()
+            .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
+    );
+    let findings = soar::run_on_new_findings(findings, &soar_bundle);
+
     // --- Intel + Risk ----------------------------------------------------
     let http_client = reqwest::Client::builder()
         .user_agent("SentinelX-Monolith/0.1")
@@ -372,6 +452,7 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         .build()
         .map_err(|e| anyhow::anyhow!("intel http client: {e}"))?;
     let intel_bundle = intel::build(http_client);
+    let kev = Arc::clone(&intel_bundle.kev);
     // When Postgres is enabled, plug PgCveLookup as an authoritative CVE
     // source — overriding the NVD-backed CveLookup that ships with the
     // intel bundle. EPSS + KEV still come from the intel bundle.
@@ -413,23 +494,22 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         Arc::clone(&risk_tuning::build(risk_tuning_weights, risk_tuning_thresholds).port)
     };
 
-    let discovery_adapter = discovery::build(
-        Arc::clone(&engagement_bundle.repo),
-        Arc::clone(&engagement_bundle.kill_switch_concrete),
-    )?;
-
     // --- Phase-3 bundles + adapters --------------------------------------
     let phase3_http = reqwest::Client::builder()
         .user_agent("SentinelX-Monolith/0.1")
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| anyhow::anyhow!("phase3 http client: {e}"))?;
-    let bas_bundle = bas::build()?;
+    let bas_bundle = bas::build(
+        Arc::clone(&engagement_bundle.kill_switch_concrete),
+        Arc::clone(&engagement_bundle.repo),
+    )?;
     // Clone the public BAS use case before the bundle is moved into
     // `phase3::build`; the lateral-movement chain adapter (P2-015) wraps
     // the same use case via `ChainExecutor` so a chain step shares the
     // safety pipeline + technique registry with single-technique runs.
     let bas_chain_use_case = Arc::clone(&bas_bundle.run_use_case);
+    let bas_guard = Arc::clone(&bas_bundle.guard);
     let collab_bundle = collab::build(&settings.collab).await?;
     // Pull the two HTTP-facing collaborator ports off the bundle before
     // it is consumed by `phase3::build` (which keeps the bundle alive
@@ -439,14 +519,18 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     let ml_bundle = ml::build(&settings.iam.attempt_email_pepper);
     let cloud_bundle = cloud::build(phase3_http.clone(), &settings.cloud);
     let cloud_inventory_port = Arc::clone(&cloud_bundle.list);
-    let cloud_drift_bundle = cloud_drift::build(Arc::clone(&cloud_bundle.use_case));
+    let cloud_drift_bundle =
+        cloud_drift::build(Arc::clone(&cloud_bundle.use_case), Arc::clone(&docs));
     let cloud_drift_port = Arc::clone(&cloud_drift_bundle.port);
     let autonomy_bundle = autonomy::build(
         phase3_http.clone(),
         settings.iam.attempt_email_pepper.clone(),
         Arc::clone(&bas_bundle.run_use_case),
         &settings.github,
-    )?;
+        Arc::clone(&bas_guard),
+        Arc::clone(&docs),
+    )
+    .await?;
     let autonomy_propose_pr = Arc::clone(&autonomy_bundle.propose_pr);
     let autonomy_submit_threat = Arc::clone(&autonomy_bundle.submit_threat);
     let autonomy_schedule_validation = Arc::clone(&autonomy_bundle.schedule_validation);
@@ -503,6 +587,13 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     } else {
         asset_write::AssetWriteBundle::build(Arc::new(repository::InMemoryAssets::default()))
     };
+    let discovery_adapter = discovery::build(
+        Arc::clone(&engagement_bundle.repo),
+        Arc::clone(&engagement_bundle.kill_switch_concrete),
+        &settings.engagement,
+        Arc::clone(&asset_write_bundle.write),
+    )?;
+
     let pentest_bundle = pentest::build(
         pentest_graph,
         pentest_report_uc,
@@ -518,6 +609,7 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
             assets: Arc::clone(&assets),
             asset_write: Arc::clone(&asset_write_bundle.write),
         },
+        settings.code_scan.clone(),
     )?;
     let remediation_bundle = remediation::build(phase3_http.clone(), &settings.ai_copilot);
     let compliance_bundle = compliance::build();
@@ -548,6 +640,7 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         remediation_bundle,
         compliance_bundle,
         Arc::clone(&findings),
+        Arc::clone(&assets),
         Arc::clone(&tenants),
         Arc::clone(&engagement_bundle.service),
         Arc::clone(&branding_store),
@@ -555,18 +648,31 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
 
     // P2-001 — scheduled report distribution. Delegates rendering to the
     // phase3 report port; the background tick loop runs due schedules.
-    let report_scheduler_bundle = report_scheduler::build(Arc::clone(&phase3.report));
+    let report_scheduler_bundle = report_scheduler::build(
+        Arc::clone(&phase3.report),
+        Arc::clone(&docs),
+        mailer.clone(),
+        sx_audit::prelude::RecordAuditEventUseCase::new(Arc::clone(&audit_query_bundle.sink)),
+    );
     // #3 — comprehensive cross-module report aggregator (server-side
     // counterpart to the dashboard /dashboard/reporting page).
+    let report_schedules = Arc::clone(&report_scheduler_bundle.port);
     let comprehensive_report_bundle = comprehensive_report::build(Arc::clone(&findings));
 
     // --- Admin user provisioning ----------------------------------------
     // Shares the IAM bundle's in-memory user repo + Argon2id hasher so
     // admin-provisioned users land in the same store the bootstrap admin
     // does and can subsequently authenticate against `/v1/auth/login`.
+    let roles_bundle = roles::build(
+        Arc::clone(&iam_bundle.users),
+        postgres_bundle
+            .as_ref()
+            .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
+    );
     let admin_bundle = admin::build(
         Arc::clone(&iam_bundle.users),
         Arc::clone(&iam_bundle.hasher),
+        Arc::clone(&roles_bundle.roles),
     );
 
     // --- Customer-facing auth (signup / verify / forgot / reset) --------
@@ -576,20 +682,30 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     let ca_bundle = customer_auth::build(
         Arc::clone(&iam_bundle.users),
         Arc::clone(&iam_bundle.hasher),
+        Arc::clone(&docs),
+        mailer.clone(),
     );
 
     // --- BAS approvals (two-person rule store) --------------------------
-    // Postgres-backed when the bundle is live; falls back to the
-    // in-memory store for dev / standalone runs.
-    let approvals_port: Arc<dyn sx_api::port::ApprovalPort> =
+    // The approver is resolved from the authenticated user's account, and
+    // the engagement must belong to their tenant.
+    let approvals_store: Arc<dyn sx_storage::repository::ApprovalRepository> =
         if let Some(pg) = postgres_bundle.as_ref() {
-            approvals::build_postgres(pg.pool.clone(), settings.database.statement_timeout_ms)
+            Arc::new(sx_storage::repository::PgApprovalRepository::new(
+                pg.pool.clone(),
+                settings.database.statement_timeout_ms,
+            ))
         } else {
-            Arc::new(approvals::InMemoryApprovalStore::new())
+            Arc::new(approvals::InMemoryApprovalStore::default())
         };
+    let approvals_port: Arc<dyn sx_api::port::ApprovalPort> =
+        Arc::new(approvals::ApprovalAdapter::new(
+            approvals_store,
+            Arc::clone(&iam_bundle.users),
+            Arc::clone(&engagement_bundle.repo),
+        ));
 
     // --- IAM roles, asset writes, tenant writes, audit query (built before seed move) --
-    let roles_bundle = roles::build();
     // (audit_query_bundle is built above, ahead of the engagement bundle.)
     // P1-004 — automated compliance-evidence collector adapter (PRG-01).
     // The audit-chain integrity collector verifies the tenant's append-only
@@ -599,12 +715,15 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     // reference repository otherwise; production swaps the WORM impl for an
     // `aws-sdk-s3` Object-Lock adapter and the store for a Postgres adapter
     // (`20270601000000__create_compliance_evidence.sql`).
-    let compliance_evidence_bundle =
-        compliance_evidence::build(Arc::clone(&audit_query_bundle.sink));
+    let compliance_evidence_bundle = compliance_evidence::build(
+        Arc::clone(&audit_query_bundle.sink),
+        Arc::clone(&docs),
+        &settings.jwt.signing_key,
+    );
     // P1-015 — external audit-chain anchor bundle (in-memory repo +
     // shared AnchorRunner). Periodic scheduler integration is left for
     // a future ticket; the HTTP read endpoints work today.
-    let audit_anchor_bundle = audit_anchor::build();
+    let audit_anchor_bundle = audit_anchor::build(Arc::clone(&docs));
     // --- MFA (TOTP) bundle — in-memory store of `(user_id → secret +
     //                          recovery hashes)`. Composed before the
     //                          AppState assembly below.
@@ -630,7 +749,14 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     }
     // --- OCSF log-ingest bundle — in-memory ring buffer + per-tenant
     // token-bucket rate limiter (MED-001) seeded from `sx-config`.
-    let log_ingest_bundle = log_ingest::build(&settings.log_ingest_rate_limit);
+    let log_ingest_bundle = log_ingest::build(
+        &settings.log_ingest_rate_limit,
+        Arc::clone(&docs),
+        postgres_bundle
+            .as_ref()
+            .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
+    )
+    .await;
     // --- SCIM 2.0 (P0-005) — in-memory provisioner + durable (Postgres)
     //     SCIM bearer tokens when the DB is enabled.
     let scim_bundle = scim::build(
@@ -728,30 +854,29 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     // --- CRIT-004 logout bundle (OIDC RP + back-channel + front-channel
     //     and SAML back-channel receiver). Built up-front so the same
     //     session registry is shared with the login flow that needs to
-    //     register every new `(jti, id_token, sid, SessionIndex)` tuple.
+    //     register every new `(sid, id_token, IdP sid)` tuple.
     let logout_base_url = settings.server.bind_addr.to_string();
+    let oidc_http = reqwest::Client::builder()
+        .user_agent("SentinelX-Monolith/0.1")
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| anyhow::anyhow!("oidc http client: {e}"))?;
+    let oidc_verifier = oidc::verifier(&settings.oidc, oidc_http);
     let logout_bundle = logout::build(
         &settings.oidc,
         &settings.saml,
         saml_idp_store_shared,
         format!("https://{logout_base_url}"),
         format!("https://{logout_base_url}/login?logged_out=1"),
+        session_revoker,
+        oidc_verifier.clone(),
     );
     // --- Plugins (P3-007) — in-memory registry + dispatch history.
     let plugins_bundle = if let Some(pg) = postgres_bundle.as_ref() {
-        use secrecy::ExposeSecret;
-        // Encrypt the per-plugin webhook secret at rest with the local AEAD
-        // cipher (key derived from the deployment signing key), instead of
-        // storing it plaintext. A KMS-backed SecretCipher drops in here when
-        // one is configured.
-        let cipher: Arc<dyn sx_webhooks::signing::secret_cipher::SecretCipher> =
-            Arc::new(secret_cipher::LocalSecretCipher::from_signing_key(
-                settings.jwt.signing_key.expose_secret().as_bytes(),
-            ));
         plugins::build_pg(
             pg.pool.clone(),
             settings.database.statement_timeout_ms,
-            cipher,
+            Arc::clone(&cipher),
         )
     } else {
         plugins::build()
@@ -761,11 +886,6 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     //     production deploy phase via the timestamped migration
     //     (`ir_incidents` + `ir_step_audit`); the API surface is stable
     //     either way.
-    let ir_bundle = ir::build(
-        postgres_bundle
-            .as_ref()
-            .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
-    );
     // Bulk-import bundle reuses the same `AssetWritePort` trait object so
     // duplicate detection and tenant scoping share one mutex with the
     // per-row `POST /v1/assets` flow.
@@ -888,16 +1008,12 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     // `OidcExchangePort`. Disabled by default; flip `oidc.enabled = true`
     // in the loader config (plus issuer/audience/jwks_url) to install the
     // real JWKS-backed verifier.
-    let oidc_http = reqwest::Client::builder()
-        .user_agent("SentinelX-Monolith/0.1")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| anyhow::anyhow!("oidc http client: {e}"))?;
     let oidc_exchange = oidc::build(
         &settings.oidc,
         Arc::clone(&iam_bundle.users),
         Arc::clone(&iam_bundle.issue),
-        oidc_http,
+        oidc_verifier,
+        Arc::clone(&logout_bundle.sessions),
     );
 
     // MED-004 — OAuth2 token endpoint + admin secret rotation + JWKS
@@ -906,24 +1022,34 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     // signing-key registry is wired empty (HS-only deployment publishes
     // an empty JWKS); RS/EdDSA support lands once the asymmetric-key
     // rollout completes (LOW backlog).
-    let oidc_client_bundle = oidc_client::build(oidc_client::BuildConfig {
-        expected_audience: format!("https://{logout_base_url}/v1/oauth/token"),
-        jwt_cfg: iam_runtime.jwt.clone(),
-        registry: sx_iam::service::SigningKeyRegistry::empty(),
-    });
+    let oidc_client_bundle = oidc_client::build(
+        oidc_client::BuildConfig {
+            expected_audience: format!("https://{logout_base_url}/v1/oauth/token"),
+            jwt_cfg: iam_runtime.jwt.clone(),
+            registry: sx_iam::service::SigningKeyRegistry::empty(),
+        },
+        Arc::clone(&docs),
+        Arc::clone(&cipher),
+    );
     if settings.bootstrap.enabled {
         let tenant_id = settings.bootstrap.admin_tenant_id.map_or_else(
             sx_iam::domain::TenantId::new,
             sx_iam::domain::TenantId::from_uuid,
         );
-        let (cid, _secret) =
-            oidc_client::seed_dev_client(&oidc_client_bundle, tenant_id, "sx-dev-client");
-        tracing::info!(
-            target: "adapters.oidc_client",
-            tenant_id = %tenant_id,
-            client_id = %cid,
-            "seeded dev-mode OIDC confidential client"
-        );
+        match oidc_client::seed_dev_client(&oidc_client_bundle, tenant_id, "sx-dev-client").await {
+            Ok((cid, _secret)) => tracing::info!(
+                target: "adapters.oidc_client",
+                tenant_id = %tenant_id,
+                client_id = %cid,
+                "seeded dev-mode OIDC confidential client"
+            ),
+            Err(e) => tracing::warn!(
+                target: "adapters.oidc_client",
+                tenant_id = %tenant_id,
+                error = %e,
+                "dev-mode OIDC client not seeded"
+            ),
+        }
     }
 
     // --- UEBA (P2-005) — must be built BEFORE the SOC adapter because
@@ -932,29 +1058,6 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     //     the SOC ingest pipeline.
     let ueba_bundle = ueba::build();
 
-    // --- Phase-3.5+ adapters (SOC / Twin / Intel / Predictive / Redteam) -
-    let soc_bundle = soc::build(ueba_bundle.service.clone());
-    let twin_bundle = twin::build(Arc::clone(&assets), Arc::clone(&findings));
-    let intel_check_bundle = intel_check::build();
-    let pred_bundle = predictive::build(Arc::clone(&findings), Arc::clone(&assets));
-    let rt_bundle = redteam::build(Arc::clone(&engagement_bundle.repo));
-    // P1-012 — copilot human-in-loop approval queue. The composition
-    // root could in principle wire the audit_query sink in here so
-    // every transition appends to the existing audit chain; that
-    // wiring lands alongside the recorder hookup. For now the
-    // adapter runs without an audit sink — the in-crate per-token
-    // history still records every transition.
-    let copilot_approval_bundle = copilot_approval::build(None);
-    // P3-005 — SOAR low-code workflow builder. Audit recorder defaults to
-    // `None`; the per-tenant in-crate `InMemorySoarService` still records
-    // every workflow CRUD + run transition in tracing so operators have
-    // observability while the audit recorder wiring catches up.
-    let soar_bundle = soar::build(
-        None,
-        postgres_bundle
-            .as_ref()
-            .map(|pg| (pg.pool.clone(), settings.database.statement_timeout_ms)),
-    );
     // P2-006 — DLP content inspection. The in-memory service ships with
     // the full inspector set + a permissive default per-tenant config.
     // When the DB is enabled, the per-tenant detector config is persisted
@@ -972,7 +1075,11 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     let runtime_audit_recorder = Arc::new(sx_audit::prelude::RecordAuditEventUseCase::new(
         Arc::clone(&audit_query_bundle.sink),
     ));
-    let runtime_bundle = runtime::build(runtime_audit_recorder);
+    let runtime_bundle = runtime::build(
+        runtime_audit_recorder,
+        Arc::clone(&docs),
+        Arc::clone(&sealed_secrets),
+    );
     if settings.bootstrap.enabled {
         runtime::seed_dev_tenant_key(&runtime_bundle, &settings.bootstrap).await;
     }
@@ -993,16 +1100,37 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     // The standalone endpoint is engagement-gated exactly like the pentest
     // `dast_api` phase: base_url must be authorised by the caller-named
     // engagement (kill switch, status, RoE window, denylist, ceiling, scope).
-    let api_dast_bundle = api_dast::build(Arc::new(pentest::EngagementDastAuthorizer::new(
-        Arc::clone(&engagement_bundle.repo),
-        Arc::clone(&engagement_bundle.kill_switch_concrete),
-        &settings.engagement,
-    )))?;
-    // P3-006 — Threat-hunting KQL/SPL-like query surface. The bundle
-    // installs a `NullExecutor` until the shared ClickHouse HTTP client
-    // is plumbed through; the parser + compiler + audit pipeline is
-    // fully wired and the tenant-isolation predicate is non-bypassable.
-    let hunt_bundle = hunt::build();
+    let scan_authorizer: Arc<dyn api_dast::DastScopeAuthorizer> =
+        Arc::new(pentest::EngagementDastAuthorizer::new(
+            Arc::clone(&engagement_bundle.repo),
+            Arc::clone(&engagement_bundle.kill_switch_concrete),
+            &settings.engagement,
+        ));
+    let api_dast_bundle = api_dast::build(Arc::clone(&scan_authorizer), Arc::clone(&docs))?;
+    // The passive header scan answers to the same engagement gate.
+    let http_header_scanner = scanner_http::build(scan_authorizer, Arc::clone(&docs))?;
+    // --- Phase-3.5+ adapters (SOC / Twin / Intel / Predictive / Redteam) -
+    let soc_bundle = soc::build(ueba_bundle.service.clone());
+    let twin_bundle = twin::build(Arc::clone(&assets), Arc::clone(&findings));
+    let intel_check_bundle = intel_check::build();
+    let pred_bundle = predictive::build(Arc::clone(&findings), Arc::clone(&assets));
+    let rt_bundle = redteam::build(Arc::clone(&engagement_bundle.repo));
+    // P1-012 — copilot human-in-loop approval queue; every transition is
+    // appended to the audit chain.
+    let copilot_approval_bundle = copilot_approval::build(
+        Some(Arc::new(sx_audit::prelude::RecordAuditEventUseCase::new(
+            Arc::clone(&audit_query_bundle.sink),
+        ))),
+        Arc::clone(&docs),
+    );
+    // P3-006 — threat hunting over the ingested log events; every query is
+    // written to the audit chain.
+    let hunt_port = hunt::build(
+        Arc::clone(&log_ingest_bundle.events),
+        Arc::new(sx_hunt::SxAuditHook::new(Arc::new(
+            sx_audit::prelude::RecordAuditEventUseCase::new(Arc::clone(&audit_query_bundle.sink)),
+        ))),
+    );
     // AI-SEC-001 — comprehensive AI security audit. In-memory asset source
     // (seeded demo inventory) + in-memory copilot-decision audit sink; the
     // service records every run to the sink (ADR-0004 §7).
@@ -1043,11 +1171,20 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     // P2-009 — GRC outbound integration. Reuses the long-lived
     // `phase3_http` client so the connector pool is shared with the
     // rest of the outbound adapters.
-    let grc_bundle = grc::build(phase3_http.clone());
+    let grc_bundle = grc::build(
+        phase3_http.clone(),
+        Arc::clone(&docs),
+        Arc::clone(&sealed_secrets),
+    );
     // P3-010 — Bug-bounty bridge (HackerOne + Bugcrowd). Shares the
     // same long-lived HTTP client and reads the in-memory finding
     // corpus for inbound dedupe.
-    let bugbounty_bundle = bugbounty::build(phase3_http.clone(), Arc::clone(&findings));
+    let bugbounty_bundle = bugbounty::build(
+        phase3_http.clone(),
+        Arc::clone(&findings),
+        Arc::clone(&docs),
+        Arc::clone(&sealed_secrets),
+    );
     let copilot_bundle = copilot::build(
         &settings.ai_copilot,
         phase3_http.clone(),
@@ -1056,7 +1193,24 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         // append prompt/response hashes + model + user id to the same
         // sx-audit-backed trail the ai-audit run path uses (ADR-0004 §7).
         Arc::clone(&copilot_audit_sink),
+        copilot_context::WorkspaceData {
+            findings: Arc::clone(&findings),
+            assets: Arc::clone(&assets),
+            kev,
+        },
     );
+    // AI test operator: plans missions with the copilot's model and runs them
+    // through the gated pentest port.
+    let operator_port = operator::build(operator::OperatorParts {
+        engagements: Arc::clone(&engagement_bundle.service),
+        pentest: Arc::clone(&pentest_bundle.port),
+        llm: sx_remediation::service::llm_client::build(&settings.ai_copilot, phase3_http.clone()),
+        copilot_audit: Arc::clone(&copilot_audit_sink),
+        recorder: Arc::new(sx_audit::prelude::RecordAuditEventUseCase::new(Arc::clone(
+            &audit_query_bundle.sink,
+        ))),
+        docs: Arc::clone(&docs),
+    });
     // GraphSAGE per-asset risk cache shared between the writer (graphsage_job)
     // and the read port (graphsage_port). Both jobs are spawned but their
     // JoinHandles are dropped — Tokio aborts them on runtime shutdown.
@@ -1077,10 +1231,6 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     //                           threshold.
     //   * `intel_feeds_job`   — TAXII poller cadence; spawned only when
     //                           `intel_feeds.enabled`.
-    //   * `continuous_sim`    — 1-minute cadence; polls the autonomy
-    //                           continuous simulator over a stub
-    //                           catalogue + stub `SimulationPort`. The
-    //                           real BAS hookup is deferred.
     //
     // A `CancellationToken` is built so the spawn helpers can cooperate
     // with a future shutdown surface; the current build never trips it
@@ -1092,55 +1242,21 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     let shutdown_token = tokio_util::sync::CancellationToken::new();
     let mut job_handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(5);
 
-    // MED-003 — webhook signing-key rotation, now wired live (replaces the
-    // deterministic-422 Disabled adapter). The signing-key store is
-    // Postgres-backed when the DB is enabled (keys survive restart), else
-    // in-memory for dev. The HMAC secret column rides the SecretCipher
-    // seam — PlaintextCipher in the non-KMS build, matching the platform's
-    // posture; a KMS-backed cipher drops in without code change. The
-    // rotation audit log uses the in-memory sink (rotations themselves are
-    // durable; the separate audit log is a noted follow-up). The force-
-    // rotate admin route and the background cadence job share one rotator.
-    let webhook_key_rotation_admin: Arc<dyn sx_api::port::WebhookKeyRotationAdminPort> = {
-        use sx_webhooks::signing::audit::RotationAuditSink;
-        use sx_webhooks::signing::secret_cipher::{PlaintextCipher, SecretCipher};
-        use sx_webhooks::signing::store::SigningKeyStore;
-        use sx_webhooks::{InMemorySigningKeyStore, WebhookKeyRotator};
-
-        let cipher: Arc<dyn SecretCipher> = Arc::new(PlaintextCipher);
-        // Durable rotation-audit trail: forward every mint/retire into the
-        // shared hash-chained sx-audit log (same sink the audit-query
-        // endpoints read), instead of a process-local buffer.
-        let rotation_recorder = Arc::new(sx_audit::prelude::RecordAuditEventUseCase::new(
-            Arc::clone(&audit_query_bundle.sink),
-        ));
-        let audit: Arc<dyn RotationAuditSink> = Arc::new(
-            webhooks_admin::RotationAuditChainSink::new(rotation_recorder),
-        );
-        let rotator = if let Some(pg) = postgres_bundle.as_ref() {
-            sx_storage::repository::webhook_signing_keys::build_pg_rotator(
-                pg.pool.clone(),
-                settings.database.statement_timeout_ms,
-                Arc::clone(&cipher),
-                Arc::clone(&audit),
-            )
-        } else {
-            let store: Arc<dyn SigningKeyStore> = Arc::new(InMemorySigningKeyStore::new());
-            WebhookKeyRotator::new(store, Arc::clone(&cipher), Arc::clone(&audit))
-        };
-        // Background cadence job (spawned when webhook_signing_rotation is
-        // enabled — now the default). Shares a clone of the rotator.
-        if let Some(handle) =
-            webhooks_rotation_job::spawn(&settings.webhook_signing_rotation, rotator.clone())
-        {
-            job_handles.push(handle);
-        }
-        webhooks_admin::InProcessWebhookKeyRotationAdmin::new(
-            rotator,
-            Arc::new(settings.webhook_signing_rotation.clone()),
-        )
-        .into_arc()
-    };
+    // --- MED-003: webhook signing-key rotation ---------------------------
+    // Background cadence job (spawned when webhook_signing_rotation is
+    // enabled) and the force-rotate admin route share `webhook_rotator`.
+    if let Some(handle) = webhooks_rotation_job::spawn(
+        &settings.webhook_signing_rotation,
+        webhook_rotator.clone(),
+        Arc::clone(&tenants),
+    ) {
+        job_handles.push(handle);
+    }
+    let webhook_key_rotation_admin = webhooks_admin::InProcessWebhookKeyRotationAdmin::new(
+        webhook_rotator,
+        Arc::new(settings.webhook_signing_rotation.clone()),
+    )
+    .into_arc();
 
     // GraphSAGE — 15 minutes.
     job_handles.push(graphsage_job::spawn(
@@ -1237,16 +1353,6 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         );
     }
 
-    // Continuous simulator — 1 minute. Stub catalogue + stub
-    // `SimulationPort` returning `Pass` for now; the real BAS hookup
-    // lands in a follow-up phase.
-    let continuous_simulator = continuous_sim::build_stub_simulator()
-        .map_err(|e| anyhow::anyhow!("continuous simulator stub init: {e}"))?;
-    job_handles.push(continuous_sim::spawn(
-        continuous_simulator,
-        shutdown_token.clone(),
-    ));
-
     // --- CRIT-002: audit chain background verifier ----------------------
     //
     // Default cadence: 5 min per tenant (sx_audit::DEFAULT_INTERVAL).
@@ -1293,7 +1399,7 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         shutdown_token.clone(),
     ));
     // P2-001 — scheduled-report distribution tick loop.
-    job_handles.push(report_scheduler::spawn(&report_scheduler_bundle));
+    job_handles.extend(report_scheduler::spawn(report_scheduler_bundle));
     // #6 — SCA/SBOM continuous monitor. Parses the checked-in grype report
     // into findings (which auto-alert via the #2 decorator). No-ops unless
     // bootstrap is enabled with a tenant id and the report exists.
@@ -1326,6 +1432,9 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
     drop(shutdown_token);
 
     Ok(AppState {
+        audit_write: Arc::new(audit_write::AuditWriteAdapter::new(Arc::new(
+            sx_audit::prelude::RecordAuditEventUseCase::new(Arc::clone(&audit_query_bundle.sink)),
+        ))),
         // SELL-P1-05: readiness checks the live Postgres pool (SELECT 1)
         // when the database is enabled, else reports in-memory dev mode.
         readiness: Arc::new(readiness::MonolithReadinessProbe::new(
@@ -1355,13 +1464,14 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         release_channel_cfg: Arc::new(settings.release_channel.clone()),
         bas: phase3.bas,
         pentest: pentest_bundle.port,
+        operator: operator_port,
         graph: phase3.graph,
         blast_radius: Arc::new(blast_radius::BlastRadiusAdapter::new(
             graph_for_blast_radius,
         )),
         report: phase3.report,
         branding: branding_bundle.branding,
-        report_schedules: Arc::clone(&report_scheduler_bundle.port),
+        report_schedules,
         comprehensive_report: comprehensive_report_bundle.port,
         report_diff: phase3.report_diff,
         remediation: phase3.remediation,
@@ -1377,9 +1487,13 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         create_user: admin_bundle.create_user,
         customer_auth: ca_bundle.auth,
         approvals: approvals_port,
-        bas_history: Arc::new(bas::InMemoryBasRunHistory::default()),
-        bas_chain: Arc::new(bas_chain::InMemoryBasChainAdapter::new(bas_chain_use_case)),
-        http_header_scanner: Arc::new(scanner_http::HttpHeaderScanner::new(phase3_http.clone())),
+        bas_history: Arc::new(bas::BasRunHistory::new(Arc::clone(&docs))),
+        bas_chain: Arc::new(bas_chain::BasChainAdapter::new(
+            bas_chain_use_case,
+            bas_guard,
+            Arc::clone(&docs),
+        )),
+        http_header_scanner: Arc::new(http_header_scanner),
         soc: soc_bundle.soc,
         twin: twin_bundle.twin,
         intel_check: intel_check_bundle.check,
@@ -1454,7 +1568,7 @@ pub(crate) async fn build_app_state(settings: &Settings) -> anyhow::Result<AppSt
         jwks_publish: oidc_client_bundle.jwks,
         api_dast: api_dast_bundle.api_dast,
         bugbounty: bugbounty_bundle.bugbounty,
-        hunt: hunt_bundle.hunt,
+        hunt: hunt_port,
         ai_audit: ai_audit_bundle.ai_audit,
         admin_user_list: admin_bundle.admin_user_list,
         intel_feed_status: intel_feed_status::InMemoryIntelFeedStatusAdapter::shared(),

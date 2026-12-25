@@ -46,13 +46,14 @@ pub mod secret;
 pub use crate::error::ConfigError;
 pub use crate::loader::{load, load_from, CONFIG_PATH_ENV, ENV_NESTED_SEPARATOR, ENV_PREFIX};
 pub use crate::schema::{
-    default_tsa_endpoints, AiCopilotConfig, AntiAbuseConfig, Argon2Params, AwsConfig, AzureConfig,
-    AzureKekConfig, CloudConfig, CompositeWeights, DatabaseConfig, DenylistEntry, DenylistKind,
-    DiscoveryConfig, EffectiveRiskConfig, EngagementConfig, ExternalLlmTarget, GcpConfig,
-    GithubConfig, GraphConfig, IamConfig, IntegrationsConfig, IntelFeedsConfig, Intensity,
-    JiraAuthKind, JiraIntegrationConfig, JwtAlgorithm, JwtConfig, KekConfig, KekProviderKind,
-    LockoutPolicy, LogFormat, LogLevel, MtlsConfig, OidcConfig, PagerDutyIntegrationConfig,
-    RedisConfig, RiskConfig, RiskThresholdsConfig, RiskWeightsConfig, SamlConfig, SecretsConfig,
-    ServerConfig, Settings, TelemetryConfig, TenantRiskOverride, TenantTsaConfig,
-    TsaEndpointConfig, TsaFallbackConfig, DEV_PLACEHOLDER_CA_PEM, WEIGHTS_SUM_MAX, WEIGHTS_SUM_MIN,
+    default_tsa_endpoints, AiCopilotConfig, AiProvider, AntiAbuseConfig, Argon2Params, AwsConfig,
+    AzureConfig, AzureKekConfig, CloudConfig, CompositeWeights, DatabaseConfig, DenylistEntry,
+    DenylistKind, DiscoveryConfig, EffectiveRiskConfig, EngagementConfig, ExternalLlmTarget,
+    GcpConfig, GithubConfig, GraphConfig, IamConfig, IntegrationsConfig, IntelFeedsConfig,
+    Intensity, JiraAuthKind, JiraIntegrationConfig, JwtAlgorithm, JwtConfig, KekConfig,
+    KekProviderKind, LockoutPolicy, LogFormat, LogLevel, MtlsConfig, OidcConfig,
+    PagerDutyIntegrationConfig, RedisConfig, RiskConfig, RiskThresholdsConfig, RiskWeightsConfig,
+    SamlConfig, SecretsConfig, ServerConfig, Settings, TelemetryConfig, TenantRiskOverride,
+    TenantTsaConfig, TsaEndpointConfig, TsaFallbackConfig, DEV_PLACEHOLDER_CA_PEM, WEIGHTS_SUM_MAX,
+    WEIGHTS_SUM_MIN,
 };

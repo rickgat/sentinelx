@@ -97,6 +97,15 @@ impl KillSwitch for RedisKillSwitch {
         Ok(())
     }
 
+    async fn reset(&self, scope: KillSwitchScope) -> Result<(), EngagementError> {
+        let mut conn = self.manager.clone();
+        let _: i64 = conn
+            .del(scope_key(scope))
+            .await
+            .map_err(|e| EngagementError::Internal(format!("redis: {e}")))?;
+        Ok(())
+    }
+
     async fn is_tripped(&self, scope: KillSwitchScope) -> Result<bool, EngagementError> {
         let mut conn = self.manager.clone();
         for key in cascade_keys(scope) {

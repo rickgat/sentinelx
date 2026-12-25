@@ -164,7 +164,7 @@ const TUTORIALS: ReadonlyArray<MenuTutorial> = [
     ],
     inputs: [
       "`GET /v1/findings/{id}` — single-row load.",
-      "Audit trail: `GET /v1/findings/{id}/history`.",
+      "Audit trail: `GET /v1/audit/replay`.",
     ],
     outputs: [
       "Status transition events, surfaced both here and in Remediation analytics.",

@@ -258,6 +258,18 @@ pub struct AggCall {
     pub arg2: Option<Value>,
 }
 
+impl AggCall {
+    /// Column name of the result: the alias, or the default one.
+    #[must_use]
+    pub fn output_name(&self) -> String {
+        match (&self.alias, &self.field) {
+            (Some(alias), _) => alias.clone(),
+            (None, None) => "count_".to_owned(),
+            (None, Some(field)) => format!("{}_{field}", self.kind.label()),
+        }
+    }
+}
+
 /// Aggregation kind. Matches the HIGH-005 function whitelist.
 ///
 /// See [`crate::schema::KQL_ALLOWED_FUNCTIONS`] for the authoritative list.

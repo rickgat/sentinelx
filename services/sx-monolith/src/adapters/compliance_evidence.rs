@@ -45,12 +45,18 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use secrecy::{ExposeSecret as _, SecretString};
 use sx_api::port::{ComplianceEvidencePort, ComplianceEvidencePortError};
 use sx_api::view::compliance_evidence_view::{
     BundleSummaryView, CollectEvidenceResponseView, DownloadBundleResponseView,
-    ListBundlesResponseView,
+    EvidenceArtifactView, ListBundlesResponseView,
 };
-use sx_audit::prelude::{AuditError as SxAuditError, AuditSink as SxAuditSink, VerifyChainUseCase};
+use sx_audit::prelude::{
+    Actor, ActorKind, AuditAction, AuditError as SxAuditError, AuditSink as SxAuditSink,
+    NewAuditEvent, RecordAuditEventUseCase, VerifyChainUseCase,
+};
 use sx_compliance::collector::types::{Evidence, EvidenceContentType};
 use sx_compliance::model::framework::Framework;
 use sx_compliance::p1_004::collector::{EvidenceCollector as P1004Collector, P1004CollectError};
@@ -58,13 +64,16 @@ use sx_compliance::p1_004::control::{ids, ControlId};
 use sx_compliance::p1_004::service::{
     AuditEntry, AuditSink, EvidenceCollectionService, ServiceError, TenantHmacKeyProvider,
 };
-use sx_compliance::p1_004::store::{EvidenceStore, InMemoryEvidenceStore, StoreError, TenantId};
-use sx_compliance::p1_004::worm::{InMemoryWormStore, WormStore};
+use sx_compliance::p1_004::store::{EvidenceStore, StoreError, TenantId};
+use sx_compliance::p1_004::worm::{ObjectStoreError, WormStore};
 use sx_core::value_object::ids::TenantId as CoreTenantId;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use tracing::info;
 use uuid::Uuid;
+
+use super::doc_store::DocStore;
+use super::durable::{DocEvidenceStore, DocWormStore};
 
 /// Bundle returned by [`build`] — the trait object handed to
 /// `AppState.compliance_evidence` plus the bare service for downstream
@@ -76,27 +85,28 @@ pub(crate) struct ComplianceEvidenceBundle {
     /// Direct handle to the application-layer service. Useful for the
     /// continuous-collection cron once it lands.
     pub service: Arc<EvidenceCollectionService>,
-    /// Direct handle to the in-memory WORM store so the future
-    /// pre-signed-URL adapter can be wired in without re-parsing the
-    /// composition root.
-    pub worm: Arc<InMemoryWormStore>,
 }
 
-/// Build the MVP composition: in-memory dependencies + five stub
-/// collectors. The signing key is per-tenant via a deterministic
-/// derivation that matches the in-memory test fixtures.
 /// Build the P1-004 composition. `audit_sink` is the platform's shared
-/// append-only audit chain (the same handle the rest of the monolith
-/// appends to), used by the real audit-chain integrity collector.
-#[allow(dead_code)] // wired in by `build_app_state`.
-pub(crate) fn build(audit_sink: Arc<dyn SxAuditSink>) -> ComplianceEvidenceBundle {
-    let store: Arc<dyn EvidenceStore> = Arc::new(InMemoryEvidenceStore::new());
-    let worm = Arc::new(InMemoryWormStore::new());
-    let audit: Arc<dyn AuditSink> = Arc::new(TracingAuditSink);
-    let keys: Arc<dyn TenantHmacKeyProvider> = Arc::new(DerivedTenantKey);
+/// append-only audit chain, both read by the integrity collector and
+/// appended to by every collection; `signing_key` is the deployment key the
+/// per-tenant bundle HMAC keys are derived from.
+pub(crate) fn build(
+    audit_sink: Arc<dyn SxAuditSink>,
+    docs: Arc<dyn DocStore>,
+    signing_key: &SecretString,
+) -> ComplianceEvidenceBundle {
+    let store: Arc<dyn EvidenceStore> = Arc::new(DocEvidenceStore::new(Arc::clone(&docs)));
+    let worm: Arc<dyn WormStore> = Arc::new(DocWormStore::new(docs));
+    let audit: Arc<dyn AuditSink> = Arc::new(ChainAuditSink {
+        recorder: RecordAuditEventUseCase::new(Arc::clone(&audit_sink)),
+    });
+    let keys: Arc<dyn TenantHmacKeyProvider> = Arc::new(DerivedTenantKey {
+        signing_key: signing_key.clone(),
+    });
     let service = Arc::new(EvidenceCollectionService::new(
         Arc::clone(&store),
-        Arc::clone(&worm) as Arc<dyn WormStore>,
+        Arc::clone(&worm),
         keys,
         audit,
     ));
@@ -107,14 +117,10 @@ pub(crate) fn build(audit_sink: Arc<dyn SxAuditSink>) -> ComplianceEvidenceBundl
     let port: Arc<dyn ComplianceEvidencePort> = Arc::new(EvidenceAdapter {
         service: Arc::clone(&service),
         store,
-        worm: Arc::clone(&worm) as Arc<dyn WormStore>,
+        worm,
         collectors: builtin_collectors(audit_sink),
     });
-    ComplianceEvidenceBundle {
-        port,
-        service,
-        worm,
-    }
+    ComplianceEvidenceBundle { port, service }
 }
 
 /// `EvidenceAdapter` is the trait-object façade plugged into
@@ -159,11 +165,32 @@ impl ComplianceEvidencePort for EvidenceAdapter {
             .map_err(map_service_error)?;
 
         let files: u32 = u32::try_from(outcome.files).unwrap_or(u32::MAX);
+        let artifacts = self
+            .store
+            .list_files(&tid, outcome.run_id)
+            .await
+            .map_err(map_store_error)?
+            .into_iter()
+            .map(|f| {
+                Ok(EvidenceArtifactView {
+                    id: f.id.to_string(),
+                    control_id: f.control_id,
+                    object_key: f.object_key,
+                    sha256: f.sha256,
+                    size_bytes: f.byte_len,
+                    collected_at: f
+                        .collected_at
+                        .format(&Rfc3339)
+                        .map_err(|e| ComplianceEvidencePortError::Internal(e.to_string()))?,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(CollectEvidenceResponseView {
             run_id: outcome.run_id.to_string(),
             bundle_key: outcome.bundle_key,
             bundle_sha256: outcome.bundle_sha256,
             files,
+            artifacts,
         })
     }
 
@@ -220,29 +247,21 @@ impl ComplianceEvidencePort for EvidenceAdapter {
             return Err(ComplianceEvidencePortError::NotFound);
         };
         let bundle_sha256 = row.bundle_sha256.unwrap_or_default();
-        // Defence in depth: verify the bundle is reachable in the WORM
-        // store for the calling tenant — surfaces a `Forbidden` if a
-        // different tenant somehow held the same `run_id`.
-        let _present = self
+        let body = self
             .worm
-            .exists(&tid, &bundle_key)
+            .get(&tid, &bundle_key)
             .await
             .map_err(|e| match e {
-                sx_compliance::p1_004::worm::ObjectStoreError::Forbidden => {
-                    ComplianceEvidencePortError::Forbidden
-                }
+                ObjectStoreError::Forbidden => ComplianceEvidencePortError::Forbidden,
                 other => ComplianceEvidencePortError::Dependency(other.to_string()),
             })?;
         Ok(DownloadBundleResponseView {
             run_id: parsed.to_string(),
-            bundle_key: bundle_key.clone(),
+            filename: format!("evidence-{parsed}.zip"),
+            bundle_key,
             bundle_sha256,
-            // The MVP returns an internal-scheme key so callers can
-            // distinguish it from a real S3 pre-signed URL. The
-            // production adapter substitutes
-            // `aws-sdk-s3::presigning::PresigningConfig`.
-            presigned_url: format!("sentinelx://worm/{bundle_key}"),
-            expires_in_seconds: 300,
+            size_bytes: body.len() as u64,
+            inline_payload: B64.encode(body),
         })
     }
 }
@@ -281,42 +300,68 @@ fn map_store_error(err: StoreError) -> ComplianceEvidencePortError {
 // In-memory dependencies
 // ---------------------------------------------------------------------------
 
-/// Forwards every audit entry to `tracing` so the structured fields
-/// land in the same place every other audit event in the monolith
-/// does. The production wiring substitutes an `sx-audit::AppendOnlyChain`
-/// sink.
-#[derive(Debug, Default)]
-struct TracingAuditSink;
+/// Appends every evidence event to the platform audit chain.
+struct ChainAuditSink {
+    recorder: RecordAuditEventUseCase,
+}
 
-#[async_trait]
-impl AuditSink for TracingAuditSink {
-    async fn record(&self, entry: &AuditEntry) -> Result<(), ServiceError> {
-        info!(
-            target = "compliance.evidence.audit",
-            event = entry.event,
-            tenant = entry.tenant_id.as_str(),
-            run_id = %entry.run_id,
-            bundle_key = entry.bundle_key.as_deref().unwrap_or(""),
-            "compliance evidence audit event",
-        );
-        Ok(())
+impl std::fmt::Debug for ChainAuditSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChainAuditSink").finish_non_exhaustive()
     }
 }
 
-/// Deterministic per-tenant signing key. Production replaces this with
-/// the `sx-secrets` provider; the MVP uses a stable derivation so the
-/// tenant scoping is exercised end-to-end.
-#[derive(Debug, Default)]
-struct DerivedTenantKey;
+#[async_trait]
+impl AuditSink for ChainAuditSink {
+    async fn record(&self, entry: &AuditEntry) -> Result<(), ServiceError> {
+        let Ok(tenant_id) = CoreTenantId::from_str(entry.tenant_id.as_str()) else {
+            // The chain is keyed by UUID; nothing to append to.
+            return Ok(());
+        };
+        self.recorder
+            .record(NewAuditEvent {
+                tenant_id,
+                actor: Actor {
+                    kind: ActorKind::System,
+                    id: "compliance-evidence".to_owned(),
+                    ip: None,
+                    user_agent: None,
+                },
+                action: AuditAction::Custom {
+                    code: entry.event.to_owned(),
+                },
+                resource_kind: "compliance_evidence_run".to_owned(),
+                resource_id: entry.run_id.to_string(),
+                before: None,
+                after: Some(serde_json::json!({ "bundle_key": entry.bundle_key })),
+                request_id: String::new(),
+                ts: None,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| ServiceError::Audit(e.to_string()))
+    }
+}
+
+/// Per-tenant bundle-signing key: a one-way derivation from the deployment
+/// signing key, so only this deployment can produce or check the HMAC.
+struct DerivedTenantKey {
+    signing_key: SecretString,
+}
+
+impl std::fmt::Debug for DerivedTenantKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DerivedTenantKey").finish_non_exhaustive()
+    }
+}
 
 #[async_trait]
 impl TenantHmacKeyProvider for DerivedTenantKey {
     async fn signing_key(&self, tenant_id: &TenantId) -> Result<Vec<u8>, ServiceError> {
-        // 64-byte secret per tenant — sufficient for HMAC-SHA256.
-        Ok(format!(
-            "sx-compliance-evidence-mvp-hmac::{}::{}",
-            tenant_id.as_str(),
-            "v1"
+        let label = format!("sentinelx:compliance-evidence:v1:{}", tenant_id.as_str());
+        Ok(sx_report::scheduler::hmac_sha256_hex(
+            self.signing_key.expose_secret().as_bytes(),
+            label.as_bytes(),
         )
         .into_bytes())
     }
@@ -555,6 +600,8 @@ impl P1004Collector for AuditChainIntegrityCollector {
 mod tests {
     use super::*;
     use crate::adapters::audit_query::InMemoryAuditBufferSink;
+    use crate::adapters::doc_store::MemoryDocStore;
+    use sha2::{Digest as _, Sha256};
     use tracing::warn;
 
     /// A fresh, empty in-memory audit chain for the collector to verify.
@@ -562,9 +609,17 @@ mod tests {
         Arc::new(InMemoryAuditBufferSink::new())
     }
 
+    fn test_bundle() -> ComplianceEvidenceBundle {
+        build(
+            test_audit_sink(),
+            Arc::new(MemoryDocStore::default()),
+            &SecretString::from("unit-test-signing-key".to_owned()),
+        )
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn end_to_end_collect_round_trip() {
-        let bundle = build(test_audit_sink());
+        let bundle = test_bundle();
         let out = bundle
             .port
             .collect("tenant-alpha", None, None)
@@ -582,12 +637,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dl.bundle_sha256, out.bundle_sha256);
-        assert!(dl.presigned_url.starts_with("sentinelx://worm/"));
+        assert_eq!(out.artifacts.len(), 5);
+        // What is downloaded is exactly what was hashed.
+        let bytes = B64.decode(&dl.inline_payload).unwrap();
+        assert_eq!(bytes.len() as u64, dl.size_bytes);
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), dl.bundle_sha256);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn invalid_run_id_in_download_is_unprocessable() {
-        let bundle = build(test_audit_sink());
+        let bundle = test_bundle();
         let err = bundle
             .port
             .download_bundle("t", "not-a-uuid")
@@ -598,24 +657,22 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cross_tenant_download_is_forbidden() {
-        let bundle = build(test_audit_sink());
+        let bundle = test_bundle();
         let out = bundle.port.collect("tenant-a", None, None).await.unwrap();
         let err = bundle
             .port
             .download_bundle("tenant-b", &out.run_id)
             .await
             .unwrap_err();
-        // Either Forbidden (cross-tenant) — the in-memory store returns
-        // this explicitly for cross-tenant `get_run`.
         assert!(
-            matches!(err, ComplianceEvidencePortError::Forbidden),
-            "expected Forbidden, got {err:?}"
+            matches!(err, ComplianceEvidencePortError::NotFound),
+            "expected NotFound, got {err:?}"
         );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn period_end_before_period_start_is_invalid() {
-        let bundle = build(test_audit_sink());
+        let bundle = test_bundle();
         let err = bundle
             .port
             .collect(

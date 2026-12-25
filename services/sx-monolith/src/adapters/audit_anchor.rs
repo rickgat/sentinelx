@@ -46,10 +46,13 @@ use sx_api::view::audit_anchor_view::{
 use sx_audit::anchor_external::{FreeTsaClient, TsaAnchorClient};
 use sx_audit::anchor_run::{
     AnchorRunError, AnchorRunId, AnchorRunRepository, AnchorRunner, AuditAnchorRun,
-    DefaultTsaTokenVerifier, InMemoryAnchorRunRepository, NoopCriticalEventSink,
+    DefaultTsaTokenVerifier, NoopCriticalEventSink,
 };
 use sx_core::value_object::ids::TenantId;
 use time::format_description::well_known::Rfc3339;
+
+use super::doc_store::DocStore;
+use super::durable::DocAnchorRuns;
 
 /// Bundle exposing the anchoring trait object the composition root
 /// stuffs into [`sx_api::AppState`].
@@ -70,12 +73,12 @@ impl std::fmt::Debug for AuditAnchorBundle {
     }
 }
 
-/// Build a fresh in-memory bundle.
+/// Build the bundle over the tenant document store.
 ///
 /// Pure (no I/O); the per-tenant pinned CA map is initially empty and
 /// can be hydrated later by the composition root from `sx-config`.
-pub(crate) fn build() -> AuditAnchorBundle {
-    let repo: Arc<dyn AnchorRunRepository> = Arc::new(InMemoryAnchorRunRepository::new());
+pub(crate) fn build(docs: Arc<dyn DocStore>) -> AuditAnchorBundle {
+    let repo: Arc<dyn AnchorRunRepository> = Arc::new(DocAnchorRuns::new(docs));
     // The TSA client and verifier collaborators are only exercised by
     // `verify_run`, which loads the persisted `payload_bytes` from the
     // repo — the FreeTsa transport itself never fires during a
@@ -240,6 +243,7 @@ fn map_anchor_error(err: AnchorRunError) -> Phase3PortError {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::adapters::doc_store::MemoryDocStore;
     use sx_audit::anchor_external::SHA256_LEN;
     use sx_audit::anchor_run::{AnchorRunId, AuditAnchorRun};
     use time::OffsetDateTime;
@@ -268,7 +272,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_returns_only_caller_tenant_rows() {
-        let bundle = build();
+        let bundle = build(Arc::new(MemoryDocStore::default()));
         let t1 = tenant(1);
         let t2 = tenant(2);
         bundle
@@ -305,7 +309,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_caps_at_effective_limit_and_signals_has_more() {
-        let bundle = build();
+        let bundle = build(Arc::new(MemoryDocStore::default()));
         let t = tenant(3);
         for i in 0..4i64 {
             bundle
@@ -325,7 +329,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_with_malformed_tenant_returns_forbidden() {
-        let bundle = build();
+        let bundle = build(Arc::new(MemoryDocStore::default()));
         let err = bundle
             .audit_anchor
             .list("not-a-uuid", AuditAnchorListQuery::default())
@@ -339,7 +343,7 @@ mod tests {
         // The default bundle has an empty CA map; verify must refuse
         // with a clear "no CA configured" message rather than reach
         // through to the verifier.
-        let bundle = build();
+        let bundle = build(Arc::new(MemoryDocStore::default()));
         let t = tenant(4);
         let row = make_row(t, 1_700_000_500);
         let id = row.run_id;
@@ -357,7 +361,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_with_malformed_run_id_returns_invalid() {
-        let bundle = build();
+        let bundle = build(Arc::new(MemoryDocStore::default()));
         let t = tenant(5);
         let err = bundle
             .audit_anchor

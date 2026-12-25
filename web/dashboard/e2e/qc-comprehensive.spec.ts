@@ -1,6 +1,7 @@
 import { expect, test, type ConsoleMessage, type Page, type Response } from "@playwright/test";
 
-import { ADMIN_USER, TEST_USER, login, logout } from "./helpers/auth";
+import { ADMIN_USER, TEST_USER, login, logout, openPasswordForm } from "./helpers/auth";
+import { columnCells } from "./helpers/table";
 
 /**
  * QC-2026-06-25 — Comprehensive Playwright coverage for every page in
@@ -229,19 +230,20 @@ test.describe("edge cases", () => {
     await login(page, ADMIN_USER);
     await page.getByRole("button", { name: "Logout" }).click();
     await page.waitForURL(/\/login(\/|$|\?)/, { timeout: 10_000 });
-    await expect(page.getByLabel("Email")).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible({
+      timeout: 5_000,
+    });
   });
 
   test("E2 — invalid login shows error toast and stays on /login", async ({
     page,
   }) => {
-    await page.goto("/login");
-    await expect(page.getByLabel("Email")).toBeVisible({ timeout: 5_000 });
+    await openPasswordForm(page);
 
     await page.getByLabel("Email").fill(ADMIN_USER.email);
     await page.getByLabel("Password").fill("wrong-password");
     await page
-      .getByRole("button", { name: "Sign in with email + password" })
+      .getByRole("button", { name: /^Sign in with email/ })
       .click();
 
     // We expect to stay on /login. NextAuth may bounce through
@@ -256,10 +258,7 @@ test.describe("edge cases", () => {
   });
 
   test("E3 — findings filter narrows the rendered rows", async ({ page }) => {
-    // NOTE: per the source the findings filter is a controlled `<select>` /
-    // input that updates client state ONLY — it does not push search params
-    // into the URL. We document that here and instead assert the filter
-    // collapses the rendered row count, which is the user-visible behaviour.
+    // The filter is client state only, so assert on the rendered rows.
     await login(page, ADMIN_USER);
     await page.goto("/dashboard/findings");
     await expect(page.getByRole("heading", { name: "Findings" })).toBeVisible({
@@ -269,17 +268,17 @@ test.describe("edge cases", () => {
     const table = page.getByRole("table");
     await expect(table).toBeVisible({ timeout: 5_000 });
 
-    const totalRows = await table.locator("tbody tr").count();
+    const statusCells = await columnCells(page, "Status");
+    const totalRows = await statusCells.count();
 
-    // Drive the status filter — this is the most reliable selector across
-    // versions of the page.
-    await page.getByLabel("Status").selectOption("open");
+    await page.getByRole("button", { name: /^Status/ }).click();
+    await page.getByRole("menuitemcheckbox", { name: /^open$/i }).click();
+    await page.keyboard.press("Escape");
 
     const openRows = await table.locator("tbody tr").count();
     expect.soft(openRows).toBeLessThanOrEqual(totalRows);
 
-    // Every visible row should now display "open" in column 4.
-    const statusCells = table.locator("tbody tr td:nth-child(4)");
+    // Every visible row should now display "open".
     const count = await statusCells.count();
     for (let i = 0; i < count; i += 1) {
       await expect(statusCells.nth(i)).toHaveText(/open/i, { timeout: 5_000 });

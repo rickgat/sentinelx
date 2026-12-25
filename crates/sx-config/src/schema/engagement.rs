@@ -1,9 +1,11 @@
 //! Engagement (scan job) configuration.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use ipnet::IpNet;
 use regex::Regex;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_with::{serde_as, DurationSeconds};
 use validator::Validate;
@@ -84,6 +86,78 @@ impl DenylistEntry {
     }
 }
 
+/// Minimum length of [`DomainVerificationConfig::hmac_key`], in bytes.
+const MIN_DOMAIN_KEY_BYTES: usize = 32;
+
+/// Public resolvers used for ownership lookups unless overridden.
+fn default_verification_resolvers() -> Vec<SocketAddr> {
+    vec![
+        SocketAddr::from(([1, 1, 1, 1], 53)),
+        SocketAddr::from(([9, 9, 9, 9], 53)),
+    ]
+}
+
+/// Proof-of-control requirement for engagement targets.
+///
+/// When `required`, an engagement can only become `Active` once every domain
+/// in its scope publishes the tenant-specific DNS TXT challenge. Off by
+/// default so existing deployments keep activating; turn it on wherever the
+/// platform is offered to third parties.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainVerificationConfig {
+    /// Refuse activation while any in-scope target is unverified.
+    #[serde(default)]
+    pub required: bool,
+
+    /// Key the per-tenant challenge values are derived from (HMAC-SHA256).
+    /// At least 32 bytes when `required`. Rotating it invalidates every
+    /// published challenge.
+    #[serde(default)]
+    pub hmac_key: SecretString,
+
+    /// DNS resolvers queried for the challenge. Point these at internal
+    /// resolvers to verify internal zones.
+    #[serde(default = "default_verification_resolvers")]
+    pub resolvers: Vec<SocketAddr>,
+
+    /// Allow publicly routable IP / CIDR targets, which DNS cannot prove
+    /// control of. Private ranges are always allowed.
+    #[serde(default)]
+    pub allow_public_ip_targets: bool,
+}
+
+impl Default for DomainVerificationConfig {
+    fn default() -> Self {
+        Self {
+            required: false,
+            hmac_key: SecretString::from(String::new()),
+            resolvers: default_verification_resolvers(),
+            allow_public_ip_targets: false,
+        }
+    }
+}
+
+impl DomainVerificationConfig {
+    fn check_invariants(&self) -> Result<(), crate::ConfigError> {
+        if !self.required {
+            return Ok(());
+        }
+        if self.hmac_key.expose_secret().len() < MIN_DOMAIN_KEY_BYTES {
+            return Err(crate::ConfigError::invalid(
+                "engagement.domain_verification.hmac_key",
+                "must be at least 32 bytes when verification is required",
+            ));
+        }
+        if self.resolvers.is_empty() {
+            return Err(crate::ConfigError::missing(
+                "engagement.domain_verification.resolvers",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Engagement / scan-job configuration.
 #[serde_as]
 #[derive(Debug, Clone, Deserialize, Validate)]
@@ -106,6 +180,10 @@ pub struct EngagementConfig {
 
     /// Targets that `SentinelX` must never probe, regardless of scope.
     pub global_denylist: Vec<DenylistEntry>,
+
+    /// Proof-of-control requirement for in-scope targets.
+    #[serde(default)]
+    pub domain_verification: DomainVerificationConfig,
 }
 
 impl EngagementConfig {
@@ -120,6 +198,25 @@ impl EngagementConfig {
         for (idx, entry) in self.global_denylist.iter().enumerate() {
             entry.check_invariants(idx)?;
         }
+        self.domain_verification.check_invariants()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_verification_needs_a_long_key() {
+        let mut cfg = DomainVerificationConfig {
+            required: true,
+            ..DomainVerificationConfig::default()
+        };
+        assert!(cfg.check_invariants().is_err());
+        cfg.hmac_key = SecretString::from("k".repeat(MIN_DOMAIN_KEY_BYTES));
+        cfg.check_invariants().unwrap();
+        assert!(!format!("{cfg:?}").contains("kkkk"));
     }
 }

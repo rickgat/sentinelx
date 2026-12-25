@@ -6,7 +6,7 @@
 //!
 //! ## Session registry
 //!
-//! [`SessionRegistry`] tracks, per session id (the JWT `jti` SX issues
+//! [`SessionRegistry`] tracks, per session id (the JWT `sid` SX issues
 //! on login), the artefacts the three logout flows need to look up:
 //!
 //! * `id_token` (string) — the IdP-issued JWT preserved at login. Used
@@ -23,11 +23,10 @@
 //!   revocation cannot occur even if an attacker forges a logout token
 //!   for a sid that collides across tenants.
 //!
-//! The registry is in-memory; production deployments back it with the
-//! same Postgres `iam_sessions` table the JWT validator uses. The
-//! revocation API exposes a single [`SessionRegistry::revoke`] entry
-//! that maps to the existing [`InMemorySessionRevoker`] so the bearer
-//! middleware drops the next request that arrives with the same `jti`.
+//! The registry is in-memory, so IdP-initiated logout only reaches
+//! sessions opened since the last restart. Revocation itself goes through
+//! the shared [`SessionRevoker`], so the bearer check and the refresh
+//! endpoint both refuse the session from then on.
 //!
 //! ## Replay protection
 //!
@@ -60,9 +59,11 @@ use sx_iam::service::saml::{
     verify_logout_request_signature, AssertionReplayCache, InMemoryReplayCache, InsertOutcome,
     SamlSigningAlgo, SamlSpConfig,
 };
+use sx_iam::service::JwksOidcVerifier;
 use tracing::{info, warn};
 
 use crate::adapters::saml::InMemoryIdpStore;
+use crate::adapters::session_revoker::SessionRevoker;
 
 /// Per-session record persisted by [`SessionRegistry`].
 #[derive(Debug, Clone, Default)]
@@ -84,32 +85,37 @@ pub struct SessionRecord {
 
 /// In-memory session registry. Three index maps:
 ///
-/// * `by_session_id` — the SX-issued `jti` (canonical key).
+/// * `by_session_id` — the SX-issued `sid` (canonical key).
 /// * `by_oidc_sid`   — the IdP-side `sid`.
 /// * `by_oidc_sub`   — the IdP-side `sub`.
 /// * `by_saml_idx`   — the SAML `SessionIndex`.
 ///
 /// Each secondary index stores `(tenant_id, session_id)` so a lookup
 /// produces both the session to revoke and the tenant scope check.
-#[derive(Debug, Default)]
-pub struct SessionRegistry {
+#[derive(Debug)]
+pub(crate) struct SessionRegistry {
     inner: RwLock<RegistryInner>,
+    /// The store the bearer check and the refresh endpoint consult.
+    revoker: Arc<dyn SessionRevoker>,
 }
 
 #[derive(Debug, Default)]
+#[allow(clippy::struct_field_names)] // each field is one index of the registry
 struct RegistryInner {
     by_session_id: HashMap<String, SessionRecord>,
     by_oidc_sid: HashMap<String, (String, String)>,
     by_oidc_sub: HashMap<String, (String, String)>,
     by_saml_idx: HashMap<String, (String, String)>,
-    revoked: std::collections::HashSet<String>,
 }
 
 impl SessionRegistry {
-    /// Build an empty registry.
+    /// Build an empty registry that revokes through `revoker`.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(revoker: Arc<dyn SessionRevoker>) -> Self {
+        Self {
+            inner: RwLock::default(),
+            revoker,
+        }
     }
 
     /// Upsert a session record under `session_id`. Idempotent.
@@ -185,14 +191,22 @@ impl SessionRegistry {
         guard.by_saml_idx.get(idx).cloned()
     }
 
-    /// Mark `session_id` as revoked. The bearer-token middleware checks
-    /// `is_revoked` on every request.
-    pub fn revoke(&self, session_id: &str) {
+    /// Revoke `session_id` (an SX `sid`): its access and refresh tokens are
+    /// refused from here on.
+    pub async fn revoke(&self, session_id: &str) -> Result<(), LogoutPortError> {
+        self.revoker
+            .revoke(session_id)
+            .await
+            .map_err(|e| LogoutPortError::Dependency(e.to_string()))?;
+        self.forget(session_id);
+        Ok(())
+    }
+
+    fn forget(&self, session_id: &str) {
         let mut guard = match self.inner.write() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        guard.revoked.insert(session_id.to_string());
         // Drop secondary indexes so subsequent lookups do not find a
         // stale record. We keep the canonical record so an audit query
         // can still report on the revoked session.
@@ -208,21 +222,6 @@ impl SessionRegistry {
             }
         }
     }
-
-    /// Whether `session_id` has been revoked.
-    ///
-    /// The bearer-token middleware queries this on every protected
-    /// request. Until that wiring lands the function is dead-code at
-    /// the boundary; tests in this module exercise it.
-    #[allow(dead_code)]
-    #[must_use]
-    pub fn is_revoked(&self, session_id: &str) -> bool {
-        let guard = match self.inner.read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.revoked.contains(session_id)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +229,7 @@ impl SessionRegistry {
 // ---------------------------------------------------------------------------
 
 /// Wires [`OidcRpLogoutPort`].
-pub struct OidcRpLogoutAdapter {
+pub(crate) struct OidcRpLogoutAdapter {
     end_session_endpoint: String,
     post_logout_redirect_uri: String,
     sessions: Arc<SessionRegistry>,
@@ -315,7 +314,7 @@ impl OidcRpLogoutPort for OidcRpLogoutAdapter {
         // MUST terminate its own session before bouncing to the IdP —
         // otherwise an attacker who intercepts the IdP redirect can
         // keep the SX session alive.
-        self.sessions.revoke(session_id);
+        self.sessions.revoke(session_id).await?;
         info!(
             target: "audit.iam.logout.oidc_rp",
             session_id = %session_id,
@@ -334,7 +333,7 @@ impl OidcRpLogoutPort for OidcRpLogoutAdapter {
 // ---------------------------------------------------------------------------
 
 /// Wires [`OidcBackchannelLogoutPort`].
-pub struct OidcBackchannelLogoutAdapter {
+pub(crate) struct OidcBackchannelLogoutAdapter {
     cfg: LogoutTokenVerifierConfig,
     enabled: bool,
     /// Pre-fetched JWKS. In production this would be a cache backed by
@@ -343,6 +342,8 @@ pub struct OidcBackchannelLogoutAdapter {
     /// boot. Operators can swap the implementation later without
     /// touching the port.
     jwks: Arc<RwLock<JwkSet>>,
+    /// Live source of the IdP keys; `None` only in tests, which inject a set.
+    verifier: Option<Arc<JwksOidcVerifier>>,
     sessions: Arc<SessionRegistry>,
     replay: Arc<dyn AssertionReplayCache>,
 }
@@ -363,6 +364,7 @@ impl OidcBackchannelLogoutAdapter {
             },
             enabled: cfg.enabled,
             jwks: Arc::new(RwLock::new(empty_jwks())),
+            verifier: None,
             sessions,
             replay: Arc::new(InMemoryReplayCache::new(replay_ttl)),
         }
@@ -397,7 +399,13 @@ impl OidcBackchannelLogoutPort for OidcBackchannelLogoutAdapter {
                 "OIDC is not enabled on this deployment".into(),
             ));
         }
-        let jwks = self.snapshot_jwks();
+        let jwks = match &self.verifier {
+            Some(v) => v
+                .jwks()
+                .await
+                .map_err(|e| LogoutPortError::Dependency(e.to_string()))?,
+            None => self.snapshot_jwks(),
+        };
         let claims = verify_logout_token(&self.cfg, &jwks, logout_token)
             .map_err(|_| LogoutPortError::Rejected)?;
 
@@ -437,7 +445,7 @@ impl OidcBackchannelLogoutPort for OidcBackchannelLogoutAdapter {
             // the IdP/SP trust is correctly configured.
             return Err(LogoutPortError::Rejected);
         };
-        self.sessions.revoke(&session_id);
+        self.sessions.revoke(&session_id).await?;
         Ok(())
     }
 }
@@ -464,7 +472,7 @@ fn empty_jwks() -> JwkSet {
 
 /// Wires [`OidcFrontchannelLogoutPort`]. Idempotent: revoking the same
 /// `sid` twice is a successful no-op the second time.
-pub struct OidcFrontchannelLogoutAdapter {
+pub(crate) struct OidcFrontchannelLogoutAdapter {
     enabled: bool,
     sessions: Arc<SessionRegistry>,
 }
@@ -494,7 +502,7 @@ impl OidcFrontchannelLogoutPort for OidcFrontchannelLogoutAdapter {
         // empty-input rejection as identical to a successful lookup.
         let _ct: bool = bool::from(sid.as_bytes().ct_eq(b""));
         if let Some((_tenant_id, session_id)) = self.sessions.resolve_oidc_sid(sid) {
-            self.sessions.revoke(&session_id);
+            self.sessions.revoke(&session_id).await?;
         }
         Ok(())
     }
@@ -505,7 +513,7 @@ impl OidcFrontchannelLogoutPort for OidcFrontchannelLogoutAdapter {
 // ---------------------------------------------------------------------------
 
 /// Wires [`SamlBackchannelLogoutPort`].
-pub struct SamlBackchannelLogoutAdapter {
+pub(crate) struct SamlBackchannelLogoutAdapter {
     enabled: bool,
     sp_entity_id: String,
     idp_store: InMemoryIdpStore,
@@ -593,7 +601,7 @@ impl SamlBackchannelLogoutPort for SamlBackchannelLogoutAdapter {
             if stored_tenant != tenant_id {
                 return Err(LogoutPortError::Rejected);
             }
-            self.sessions.revoke(&session_id);
+            self.sessions.revoke(&session_id).await?;
         }
         Ok(())
     }
@@ -604,7 +612,7 @@ impl SamlBackchannelLogoutPort for SamlBackchannelLogoutAdapter {
 // ---------------------------------------------------------------------------
 
 /// Wires [`OidcDiscoveryPort`].
-pub struct OidcDiscoveryAdapter {
+pub(crate) struct OidcDiscoveryAdapter {
     issuer: String,
     base_url: String,
 }
@@ -654,7 +662,7 @@ impl OidcDiscoveryPort for OidcDiscoveryAdapter {
 // ---------------------------------------------------------------------------
 
 /// Output bundle from [`build`].
-pub struct LogoutBundle {
+pub(crate) struct LogoutBundle {
     /// OIDC RP-initiated logout port.
     pub oidc_rp: Arc<dyn OidcRpLogoutPort>,
     /// OIDC back-channel logout port.
@@ -665,12 +673,8 @@ pub struct LogoutBundle {
     pub saml_backchannel: Arc<dyn SamlBackchannelLogoutPort>,
     /// OIDC discovery document port.
     pub discovery: Arc<dyn OidcDiscoveryPort>,
-    /// Session registry — exposed so the composition root can wire it
-    /// into the login flow (each successful login MUST call
-    /// `sessions.upsert(...)` to register the `id_token` + `sid` + ...).
-    /// The login wiring lands separately; the field is marked
-    /// `allow(dead_code)` until then to keep the workspace lint clean.
-    #[allow(dead_code)]
+    /// Session registry — the OIDC exchange registers every session it
+    /// opens here, so the IdP can end it later.
     pub sessions: Arc<SessionRegistry>,
 }
 
@@ -683,16 +687,19 @@ pub fn build(
     saml_idp_store: InMemoryIdpStore,
     base_url: String,
     post_logout_redirect_uri: String,
+    revoker: Arc<dyn SessionRevoker>,
+    oidc_verifier: Option<Arc<JwksOidcVerifier>>,
 ) -> LogoutBundle {
-    let sessions = Arc::new(SessionRegistry::new());
+    let sessions = Arc::new(SessionRegistry::new(revoker));
     let oidc_rp: Arc<dyn OidcRpLogoutPort> = Arc::new(OidcRpLogoutAdapter::new(
         oidc_cfg,
         Arc::clone(&sessions),
         post_logout_redirect_uri,
     ));
-    let oidc_backchannel: Arc<dyn OidcBackchannelLogoutPort> = Arc::new(
-        OidcBackchannelLogoutAdapter::new(oidc_cfg, Arc::clone(&sessions), saml_cfg.replay_ttl),
-    );
+    let mut backchannel =
+        OidcBackchannelLogoutAdapter::new(oidc_cfg, Arc::clone(&sessions), saml_cfg.replay_ttl);
+    backchannel.verifier = oidc_verifier;
+    let oidc_backchannel: Arc<dyn OidcBackchannelLogoutPort> = Arc::new(backchannel);
     let oidc_frontchannel: Arc<dyn OidcFrontchannelLogoutPort> = Arc::new(
         OidcFrontchannelLogoutAdapter::new(oidc_cfg, Arc::clone(&sessions)),
     );
@@ -721,6 +728,14 @@ fn _ensure_signing_algo_in_scope(_a: SamlSigningAlgo) {}
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::adapters::session_revoker::InMemorySessionRevoker;
+
+    fn revoker() -> Arc<dyn SessionRevoker> {
+        Arc::new(InMemorySessionRevoker::default())
+    }
+    async fn is_revoked(reg: &SessionRegistry, id: &str) -> bool {
+        reg.revoker.any_revoked(&[id]).await.unwrap()
+    }
 
     fn disabled_oidc() -> OidcConfig {
         OidcConfig::default()
@@ -742,7 +757,7 @@ mod tests {
 
     #[test]
     fn registry_upsert_then_get() {
-        let reg = SessionRegistry::new();
+        let reg = SessionRegistry::new(revoker());
         reg.upsert(
             "jti-1",
             SessionRecord {
@@ -760,7 +775,7 @@ mod tests {
 
     #[test]
     fn registry_resolves_by_oidc_sid() {
-        let reg = SessionRegistry::new();
+        let reg = SessionRegistry::new(revoker());
         reg.upsert(
             "jti-1",
             SessionRecord {
@@ -774,9 +789,9 @@ mod tests {
         assert_eq!(sid, "jti-1");
     }
 
-    #[test]
-    fn registry_revoke_drops_secondary_indexes() {
-        let reg = SessionRegistry::new();
+    #[tokio::test]
+    async fn registry_revoke_drops_secondary_indexes() {
+        let reg = SessionRegistry::new(revoker());
         reg.upsert(
             "jti-1",
             SessionRecord {
@@ -785,8 +800,8 @@ mod tests {
                 ..SessionRecord::default()
             },
         );
-        reg.revoke("jti-1");
-        assert!(reg.is_revoked("jti-1"));
+        reg.revoke("jti-1").await.unwrap();
+        assert!(is_revoked(&reg, "jti-1").await);
         assert!(reg.resolve_oidc_sid("sid-X").is_none());
     }
 
@@ -800,6 +815,8 @@ mod tests {
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         let err = bundle
             .oidc_rp
@@ -817,6 +834,8 @@ mod tests {
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         let err = bundle
             .oidc_backchannel
@@ -834,6 +853,8 @@ mod tests {
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         bundle.sessions.upsert(
             "jti-1",
@@ -855,6 +876,8 @@ mod tests {
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         bundle.sessions.upsert(
             "jti-1",
@@ -875,7 +898,7 @@ mod tests {
         assert!(r.url.contains("id_token_hint=idt-blob"));
         assert!(r.url.contains("state="));
         // Session must be revoked synchronously.
-        assert!(bundle.sessions.is_revoked("jti-1"));
+        assert!(is_revoked(&bundle.sessions, "jti-1").await);
     }
 
     #[tokio::test]
@@ -886,6 +909,8 @@ mod tests {
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         bundle.sessions.upsert(
             "jti-1",
@@ -906,7 +931,7 @@ mod tests {
             .revoke_by_sid("idp-sid-1")
             .await
             .unwrap();
-        assert!(bundle.sessions.is_revoked("jti-1"));
+        assert!(is_revoked(&bundle.sessions, "jti-1").await);
     }
 
     #[tokio::test]
@@ -917,6 +942,8 @@ mod tests {
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         // Per spec the iframe MUST get a 200 even when the SP has no
         // matching session (the user may already be logged out).
@@ -935,6 +962,8 @@ mod tests {
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         let doc = bundle.discovery.document().await.unwrap();
         assert_eq!(doc["backchannel_logout_supported"], true);
@@ -963,6 +992,8 @@ mod tests {
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         let err = bundle
             .saml_backchannel
@@ -1074,6 +1105,8 @@ j5zu3nHyNHrJ7Aoe+QnmfIo=
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
 
         // The back-channel adapter is the only port that needs JWKS
@@ -1120,7 +1153,7 @@ j5zu3nHyNHrJ7Aoe+QnmfIo=
         // Step 4 — feed the token through the adapter; session revoked.
         bcl.process(&token).await.expect("first delivery succeeds");
         assert!(
-            sessions.is_revoked("jti-end-to-end"),
+            is_revoked(&sessions, "jti-end-to-end").await,
             "session revoked by back-channel logout"
         );
         // Secondary indexes are dropped on revoke; a follow-up sid
@@ -1147,6 +1180,8 @@ j5zu3nHyNHrJ7Aoe+QnmfIo=
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         let sessions = Arc::clone(&bundle.sessions);
         let bcl = OidcBackchannelLogoutAdapter::new(
@@ -1182,7 +1217,7 @@ j5zu3nHyNHrJ7Aoe+QnmfIo=
         );
 
         bcl.process(&token).await.expect("sub-based revocation");
-        assert!(sessions.is_revoked("jti-sub-only"));
+        assert!(is_revoked(&sessions, "jti-sub-only").await);
     }
 
     #[tokio::test]
@@ -1196,6 +1231,8 @@ j5zu3nHyNHrJ7Aoe+QnmfIo=
             InMemoryIdpStore::empty(),
             "https://sx.example.com".into(),
             "https://sx.example.com/login?logged_out=1".into(),
+            revoker(),
+            None,
         );
         let sessions = Arc::clone(&bundle.sessions);
         let bcl = OidcBackchannelLogoutAdapter::new(

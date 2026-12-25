@@ -15,9 +15,12 @@
 //! Future iterations will plug a ClickHouse-backed implementation behind
 //! the same trait without touching the controller or HTTP surface.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use sx_api::port::{
     LogIngestError, LogIngestPort, LogRateLimitDecision, LogRateLimitError, LogRateLimitPort,
     LogRateLimitTierSnapshot,
@@ -27,50 +30,128 @@ use sx_config::schema::log_ingest::LogIngestRateLimitConfig;
 use sx_log_ingest::rate_limit::{RateDecision, RateLimiter, Tier, TierRates, TierRatesTable};
 use sx_log_ingest::{LogIngestService, OcsfEvent};
 
+use super::doc_store::{DocError, DocStore, Docs};
+
 /// Bundle returned to the composition root.
 pub(crate) struct LogIngestBundle {
-    /// HTTP-facing log-ingest port — registered on `AppState::log_ingest`.
+    /// HTTP-facing ingest port.
     pub log_ingest: Arc<dyn LogIngestPort>,
-    /// HTTP-facing rate-limiter port — registered on
-    /// `AppState::log_rate_limit`. MED-001.
+    /// HTTP-facing per-tenant rate limiter.
     pub log_rate_limit: Arc<dyn LogRateLimitPort>,
+    /// The stored events, for threat hunting.
+    pub events: Arc<LogIngestAdapter>,
 }
 
-/// Build the in-memory log-ingest adapter pre-loaded with the three
-/// built-in OCSF parsers (CloudTrail, RFC 5424 syslog, Suricata EVE)
-/// plus the per-tenant token-bucket limiter seeded from the supplied
-/// `sx-config` schema (MED-001).
-pub(crate) fn build(cfg: &LogIngestRateLimitConfig) -> LogIngestBundle {
+/// Build the log-ingest adapters. Events are kept in Postgres when a pool is
+/// given, else in the ingest service's per-tenant buffer.
+pub(crate) async fn build(
+    cfg: &LogIngestRateLimitConfig,
+    docs: Arc<dyn DocStore>,
+    postgres: Option<(PgPool, u64)>,
+) -> LogIngestBundle {
     let table = TierRatesTable::new(
         TierRates::new(cfg.free.per_sec_rate, cfg.free.burst),
         TierRates::new(cfg.pro.per_sec_rate, cfg.pro.burst),
         TierRates::new(cfg.enterprise.per_sec_rate, cfg.enterprise.burst),
     );
-    // `check_invariants` (called by the config loader) already
-    // restricted this to one of {free, pro, enterprise}; fall back to
-    // free defensively so a future schema bug cannot panic the boot.
     let default_tier = Tier::parse(&cfg.default_tier).unwrap_or(Tier::Free);
     let limiter = Arc::new(RateLimiter::new(table, default_tier));
+    let rate_limit = LogRateLimitAdapter {
+        limiter,
+        tiers: Docs::new(docs, "log_rate_tier", 1),
+    };
+    if let Err(e) = rate_limit.restore().await {
+        tracing::error!(error = %e, "stored log-ingest tiers not applied; tenants run on the default");
+    }
+    let events = Arc::new(LogIngestAdapter {
+        service: LogIngestService::with_builtins(),
+        postgres,
+        appended: AtomicU64::new(0),
+    });
     LogIngestBundle {
-        log_ingest: Arc::new(LogIngestAdapter::new(LogIngestService::with_builtins())),
-        log_rate_limit: Arc::new(LogRateLimitAdapter::new(Arc::clone(&limiter))),
+        log_ingest: Arc::clone(&events) as Arc<dyn LogIngestPort>,
+        log_rate_limit: Arc::new(rate_limit),
+        events,
     }
 }
 
-/// Concrete adapter — delegates to the underlying ring-buffer service and
-/// projects [`OcsfEvent`] into [`OcsfEventView`] on the listing side.
-#[derive(Debug, Clone)]
+/// Newest events kept per tenant in Postgres.
+const RETAINED_EVENTS: i64 = 50_000;
+
+/// Appends between two retention sweeps.
+const SWEEP_EVERY: u64 = 1_000;
+
+/// [`LogIngestPort`] over the parser registry and the event store.
+#[derive(Debug)]
 pub(crate) struct LogIngestAdapter {
     service: LogIngestService,
+    postgres: Option<(PgPool, u64)>,
+    appended: AtomicU64,
+}
+
+fn store_err(e: impl std::fmt::Display) -> LogIngestError {
+    LogIngestError::Internal(format!("event store: {e}"))
 }
 
 impl LogIngestAdapter {
-    /// Wrap the supplied service.
-    pub(crate) const fn new(service: LogIngestService) -> Self {
-        Self { service }
+    /// The newest `limit` events of `tenant_id`, newest first.
+    pub(crate) async fn recent(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+    ) -> Result<Vec<OcsfEvent>, LogIngestError> {
+        let Some((pool, timeout)) = &self.postgres else {
+            return self.service.list(tenant_id, limit).await.map_err(map_err);
+        };
+        let (mut tx, tenant) = begin(pool, *timeout, tenant_id).await?;
+        let rows: Vec<sqlx::types::Json<OcsfEvent>> = sqlx::query_scalar(
+            "SELECT event FROM log_events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT $2",
+        )
+        .bind(tenant)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(store_err)?;
+        tx.commit().await.map_err(store_err)?;
+        Ok(rows.into_iter().map(|j| j.0).collect())
     }
 
-    /// Project a canonical OCSF event onto the wire DTO.
+    async fn append(
+        &self,
+        (pool, timeout): &(PgPool, u64),
+        tenant_id: &str,
+        event: &OcsfEvent,
+    ) -> Result<(), LogIngestError> {
+        let (mut tx, tenant) = begin(pool, *timeout, tenant_id).await?;
+        // JSONB cannot hold NUL, and a log line may contain one.
+        let event = serde_json::to_string(event)
+            .map_err(store_err)?
+            .replace("\\u0000", "\\ufffd");
+        sqlx::query("INSERT INTO log_events (tenant_id, event) VALUES ($1, $2::jsonb)")
+            .bind(tenant)
+            .bind(event)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        if self
+            .appended
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(SWEEP_EVERY)
+        {
+            sqlx::query(
+                "DELETE FROM log_events WHERE tenant_id = $1 AND seq <= ( \
+                     SELECT seq FROM log_events WHERE tenant_id = $1 \
+                     ORDER BY seq DESC OFFSET $2 LIMIT 1)",
+            )
+            .bind(tenant)
+            .bind(RETAINED_EVENTS)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        }
+        tx.commit().await.map_err(store_err)
+    }
+
     fn project(event: OcsfEvent) -> OcsfEventView {
         OcsfEventView {
             class_uid: event.class_uid,
@@ -105,10 +186,18 @@ impl LogIngestPort for LogIngestAdapter {
         source: &str,
         payload: &str,
     ) -> Result<(), LogIngestError> {
-        self.service
-            .ingest_one(tenant_id, source, payload)
-            .await
-            .map_err(map_err)
+        let Some(postgres) = &self.postgres else {
+            return self
+                .service
+                .ingest_one(tenant_id, source, payload)
+                .await
+                .map_err(map_err);
+        };
+        let event = self
+            .service
+            .parse(tenant_id, source, payload)
+            .map_err(map_err)?;
+        self.append(postgres, tenant_id, &event).await
     }
 
     async fn list(
@@ -116,7 +205,7 @@ impl LogIngestPort for LogIngestAdapter {
         tenant_id: &str,
         limit: usize,
     ) -> Result<Vec<OcsfEventView>, LogIngestError> {
-        let items = self.service.list(tenant_id, limit).await.map_err(map_err)?;
+        let items = self.recent(tenant_id, limit).await?;
         Ok(items.into_iter().map(Self::project).collect())
     }
 }
@@ -134,17 +223,49 @@ fn map_err(err: sx_log_ingest::LogIngestError) -> LogIngestError {
 // MED-001 — per-tenant rate-limiter adapter
 // ---------------------------------------------------------------------------
 
-/// Adapter wrapping a shared [`RateLimiter`] (process-memory token
-/// buckets) behind the synchronous [`LogRateLimitPort`] trait the API
-/// crate consumes.
-#[derive(Debug, Clone)]
+async fn begin(
+    pool: &PgPool,
+    stmt_timeout_ms: u64,
+    tenant_id: &str,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, uuid::Uuid), LogIngestError> {
+    let tenant = uuid::Uuid::parse_str(tenant_id).map_err(store_err)?;
+    let mut tx = pool.begin().await.map_err(store_err)?;
+    sx_storage::tenant_context::TenantContext::apply(
+        &mut tx,
+        sx_storage::prelude::TenantId::from_uuid(tenant),
+        stmt_timeout_ms,
+    )
+    .await
+    .map_err(store_err)?;
+    Ok((tx, tenant))
+}
+
+/// An admin-assigned tier as stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredTier {
+    tier: String,
+    override_rate_per_sec: Option<u32>,
+}
+
+/// Rate limiter whose per-tenant tiers survive a restart.
+#[derive(Debug)]
 pub(crate) struct LogRateLimitAdapter {
     limiter: Arc<RateLimiter>,
+    tiers: Docs<StoredTier>,
 }
 
 impl LogRateLimitAdapter {
-    pub(crate) const fn new(limiter: Arc<RateLimiter>) -> Self {
-        Self { limiter }
+    /// Apply every stored tier to the limiter.
+    async fn restore(&self) -> Result<(), DocError> {
+        for tenant in self.tiers.tenants().await? {
+            if let Some(stored) = self.tiers.get(&tenant, "tier").await? {
+                if let Some(tier) = Tier::parse(&stored.tier) {
+                    self.limiter
+                        .set_tier(&tenant, tier, stored.override_rate_per_sec);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn project(decision: RateDecision) -> LogRateLimitDecision {
@@ -176,12 +297,13 @@ impl LogRateLimitAdapter {
     }
 }
 
+#[async_trait]
 impl LogRateLimitPort for LogRateLimitAdapter {
     fn try_acquire(&self, tenant_id: &str, endpoint: &str) -> LogRateLimitDecision {
         Self::project(self.limiter.try_acquire(tenant_id, endpoint))
     }
 
-    fn set_tier(
+    async fn set_tier(
         &self,
         tenant_id: &str,
         tier: &str,
@@ -196,6 +318,14 @@ impl LogRateLimitPort for LogRateLimitAdapter {
                 ));
             }
         }
+        let stored = StoredTier {
+            tier: parsed.as_str().to_owned(),
+            override_rate_per_sec,
+        };
+        self.tiers
+            .put(tenant_id, "tier", &stored)
+            .await
+            .map_err(|e| LogRateLimitError::Internal(e.to_string()))?;
         let rates = self
             .limiter
             .set_tier(tenant_id, parsed, override_rate_per_sec);
@@ -216,6 +346,11 @@ impl LogRateLimitPort for LogRateLimitAdapter {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::adapters::doc_store::MemoryDocStore;
+
+    async fn build(cfg: &LogIngestRateLimitConfig) -> LogIngestBundle {
+        super::build(cfg, Arc::new(MemoryDocStore::default()), None).await
+    }
 
     const TENANT: &str = "01010101-0101-0101-0101-010101010101";
     const CT: &str = r#"{
@@ -228,7 +363,7 @@ mod tests {
 
     #[tokio::test]
     async fn adapter_ingest_then_list_round_trip_projects_view() {
-        let bundle = build(&LogIngestRateLimitConfig::default());
+        let bundle = build(&LogIngestRateLimitConfig::default()).await;
         bundle
             .log_ingest
             .ingest_one(TENANT, "cloudtrail", CT)
@@ -247,7 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn adapter_unknown_source_maps_to_unknown_source_variant() {
-        let bundle = build(&LogIngestRateLimitConfig::default());
+        let bundle = build(&LogIngestRateLimitConfig::default()).await;
         let err = bundle
             .log_ingest
             .ingest_one(TENANT, "no-such-source", "{}")
@@ -258,7 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn adapter_malformed_payload_maps_to_invalid() {
-        let bundle = build(&LogIngestRateLimitConfig::default());
+        let bundle = build(&LogIngestRateLimitConfig::default()).await;
         let err = bundle
             .log_ingest
             .ingest_one(TENANT, "cloudtrail", "{not json")
@@ -269,7 +404,7 @@ mod tests {
 
     #[tokio::test]
     async fn adapter_list_for_empty_tenant_returns_empty() {
-        let bundle = build(&LogIngestRateLimitConfig::default());
+        let bundle = build(&LogIngestRateLimitConfig::default()).await;
         let items = bundle.log_ingest.list("nobody", 10).await.unwrap();
         assert!(items.is_empty());
     }
@@ -284,7 +419,7 @@ mod tests {
             },
             ..LogIngestRateLimitConfig::default()
         };
-        let bundle = build(&cfg);
+        let bundle = build(&cfg).await;
         // Admit twice (burst=2).
         let a = bundle.log_rate_limit.try_acquire(TENANT, "/v1/logs/ingest");
         let b = bundle.log_rate_limit.try_acquire(TENANT, "/v1/logs/ingest");
@@ -299,10 +434,11 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limit_adapter_set_tier_returns_new_rates() {
-        let bundle = build(&LogIngestRateLimitConfig::default());
+        let bundle = build(&LogIngestRateLimitConfig::default()).await;
         let snap = bundle
             .log_rate_limit
             .set_tier(TENANT, "enterprise", None)
+            .await
             .expect("enterprise tier must be valid");
         assert_eq!(snap.per_sec_rate, 10_000);
         assert_eq!(snap.burst, 20_000);
@@ -313,10 +449,11 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limit_adapter_set_tier_with_override_scales_burst() {
-        let bundle = build(&LogIngestRateLimitConfig::default());
+        let bundle = build(&LogIngestRateLimitConfig::default()).await;
         let snap = bundle
             .log_rate_limit
             .set_tier(TENANT, "free", Some(5_000))
+            .await
             .expect("override must apply");
         assert_eq!(snap.per_sec_rate, 5_000);
         // Free tier burst shape is 2x — override preserves the shape.
@@ -327,26 +464,28 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limit_adapter_rejects_unknown_tier() {
-        let bundle = build(&LogIngestRateLimitConfig::default());
+        let bundle = build(&LogIngestRateLimitConfig::default()).await;
         let err = bundle
             .log_rate_limit
             .set_tier(TENANT, "ultra", None)
+            .await
             .expect_err("unknown tier must reject");
         assert!(matches!(err, LogRateLimitError::InvalidTier(t) if t == "ultra"));
     }
 
     #[tokio::test]
     async fn rate_limit_adapter_rejects_zero_override() {
-        let bundle = build(&LogIngestRateLimitConfig::default());
+        let bundle = build(&LogIngestRateLimitConfig::default()).await;
         let err = bundle
             .log_rate_limit
             .set_tier(TENANT, "free", Some(0))
+            .await
             .expect_err("zero override must reject");
         assert!(matches!(err, LogRateLimitError::InvalidOverride(_)));
     }
 
-    #[test]
-    fn project_preserves_all_fields() {
+    #[tokio::test]
+    async fn project_preserves_all_fields() {
         let ev = OcsfEvent::new(
             6003,
             6,
@@ -360,5 +499,67 @@ mod tests {
         assert_eq!(view.category_uid, 6);
         assert_eq!(view.severity_id, 3);
         assert_eq!(view.metadata.source_type, "cloudtrail");
+    }
+
+    #[tokio::test]
+    async fn assigned_tier_survives_a_restart() {
+        let docs: Arc<dyn DocStore> = Arc::new(MemoryDocStore::default());
+        let cfg = LogIngestRateLimitConfig::default();
+        let first = super::build(&cfg, Arc::clone(&docs), None).await;
+        first
+            .log_rate_limit
+            .set_tier(TENANT, "enterprise", Some(7))
+            .await
+            .unwrap();
+        let second = super::build(&cfg, docs, None).await;
+        assert_eq!(
+            second.log_rate_limit.tier_of(TENANT),
+            ("enterprise".to_owned(), Some(7))
+        );
+    }
+
+    /// Live Postgres (`TEST_DATABASE_URL`): events outlive the process,
+    /// keep their tenant, and a NUL in a log line does not lose the event.
+    #[tokio::test]
+    async fn pg_events_survive_a_restart() {
+        #[allow(clippy::disallowed_methods)]
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        let tenant = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO tenants (id, name, slug, tier) VALUES ($1, 'logs', $2, 'starter')",
+        )
+        .bind(tenant)
+        .bind(format!("logs-{tenant}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let cfg = LogIngestRateLimitConfig::default();
+        let docs: Arc<dyn DocStore> = Arc::new(MemoryDocStore::default());
+        let postgres = Some((pool.clone(), 15_000));
+        let id = tenant.to_string();
+        let first = super::build(&cfg, Arc::clone(&docs), postgres.clone()).await;
+        let with_nul = CT.replace("RunInstances", "Run\\u0000Instances");
+        first
+            .log_ingest
+            .ingest_one(&id, "cloudtrail", CT)
+            .await
+            .unwrap();
+        first
+            .log_ingest
+            .ingest_one(&id, "cloudtrail", &with_nul)
+            .await
+            .unwrap();
+        let second = super::build(&cfg, docs, postgres).await;
+        assert_eq!(second.log_ingest.list(&id, 10).await.unwrap().len(), 2);
+        let other = uuid::Uuid::new_v4().to_string();
+        assert!(second.log_ingest.list(&other, 10).await.unwrap().is_empty());
+        sqlx::query("DELETE FROM tenants WHERE id = $1")
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

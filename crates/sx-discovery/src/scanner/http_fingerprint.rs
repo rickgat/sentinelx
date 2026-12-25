@@ -22,6 +22,7 @@ use crate::contracts::{Fqdn, ScanIntensity, ScopeTarget};
 use crate::error::DiscoveryError;
 use crate::model::observation::Observation;
 use crate::model::scan_result::ScanResult;
+use crate::service::rate_limiter::RATE_LIMIT_WAIT;
 use crate::service::scanner::{ScanContext, Scanner, ScannerCapabilities, ScannerId, TargetKind};
 
 /// Stable id used to register / look up this scanner.
@@ -128,7 +129,10 @@ impl Scanner for HttpFingerprintScanner {
         target: ScopeTarget,
     ) -> Result<ScanResult, DiscoveryError> {
         let url = self.target_to_url(&target)?;
-        let _permit = ctx.rate_limiter.acquire(&target.canonical_key()).await?;
+        let _permit = ctx
+            .rate_limiter
+            .acquire_within(&target.canonical_key(), RATE_LIMIT_WAIT)
+            .await?;
 
         let started_at = OffsetDateTime::now_utc();
         tracing::info!(scanner_id = %self.id(), target = %target, url = %url, "http fingerprint begin");

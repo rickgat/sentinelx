@@ -35,6 +35,14 @@ url = { workspace = true }
 secrecy = { workspace = true }
 hickory-resolver = { workspace = true }
 reqwest = { workspace = true }
+# Real TLS certificate inspection for the TLS scanner: a raw rustls
+# handshake (ring provider, matching the rest of the workspace) captures the
+# presented chain even when it fails validation, webpki-roots gives the public
+# trust anchors for the trust check, and x509-parser reads expiry / SAN / issuer.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0"
+x509-parser = "0.17"
 futures = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

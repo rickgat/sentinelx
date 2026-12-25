@@ -17,9 +17,9 @@ use crate::middleware::rate_limit::{RateLimitConfig, RateLimiterState};
 use crate::port::{
     AdminUserListPort, AiAuditPort, ApiDastPort, ApprovalPort, AssetBulkImportPort,
     AssetRepositoryPort, AssetWritePort, AuditAnchorPort, AuditQueryPort, AuditReplayPort,
-    AuthenticateUserPort, BasChainPort, BasRunHistoryPort, BasRunPort, BlastRadiusPort,
-    BrandingPort, BugBountyPort, CalculateRiskPort, CloudDriftPort, CloudInventoryPort,
-    CollabAllocateTokenPort, CollabLookupCallbacksPort, ComplianceEvidencePort,
+    AuditWritePort, AuthenticateUserPort, BasChainPort, BasRunHistoryPort, BasRunPort,
+    BlastRadiusPort, BrandingPort, BugBountyPort, CalculateRiskPort, CloudDriftPort,
+    CloudInventoryPort, CollabAllocateTokenPort, CollabLookupCallbacksPort, ComplianceEvidencePort,
     ComplianceFrameworkPort, ComprehensiveReportPort, CopilotApprovalPort, CopilotPort,
     CreateUserPort, CustomerAuthPort, DekRotationAdminPort, DeviceRegistryPort, DeviceTrustPort,
     DlpPort, EngagementClonePort, EngagementServicePort, EngagementTransitionPort, FindingBulkPort,
@@ -27,12 +27,12 @@ use crate::port::{
     IntelCheckPort, IntelFeedStatusPort, IrPlaybooksPort, JwksPublishPort, K8sAdmissionPort,
     KillSwitchPort, LogIngestPort, LogRateLimitPort, LogoutPort, MfaPort, MlTriagePredictPort,
     OidcBackchannelLogoutPort, OidcClientRotatePort, OidcClientTokenPort, OidcDiscoveryPort,
-    OidcExchangePort, OidcFrontchannelLogoutPort, OidcRpLogoutPort, PentestPort, PluginsPort,
-    PredictivePort, ProposePrPort, ProwlerImportPort, RbaPort, ReadinessProbe, RedteamPort,
-    RefreshTokenPort, RemediationAdvisoriesPort, RemediationOutcomesPort, RemediationTrackingPort,
-    ReportDiffPort, ReportRenderPort, ReportSchedulePort, RiskTuningPort, RolesPort,
-    RunDiscoveryPort, RuntimeFalcoOverridesPort, SamlBackchannelLogoutPort, SamlIdpAdminPort,
-    SamlSpPort, ScheduleValidationPort, ScimProvisionPort, SoarPort, SocPort,
+    OidcExchangePort, OidcFrontchannelLogoutPort, OidcRpLogoutPort, OperatorPort, PentestPort,
+    PluginsPort, PredictivePort, ProposePrPort, ProwlerImportPort, RbaPort, ReadinessProbe,
+    RedteamPort, RefreshTokenPort, RemediationAdvisoriesPort, RemediationOutcomesPort,
+    RemediationTrackingPort, ReportDiffPort, ReportRenderPort, ReportSchedulePort, RiskTuningPort,
+    RolesPort, RunDiscoveryPort, RuntimeFalcoOverridesPort, SamlBackchannelLogoutPort,
+    SamlIdpAdminPort, SamlSpPort, ScheduleValidationPort, ScimProvisionPort, SoarPort, SocPort,
     SubmitThreatObservationPort, TenantRepositoryPort, TenantWritePort, TwinPort, UebaAdminPort,
     UebaPort, ValidateTokenPort, VulnIngestPort, WebauthnPort, WebhookKeyRotationAdminPort,
 };
@@ -194,6 +194,8 @@ pub struct AppState {
     /// Remediation-link tracking port — backs
     /// `PATCH/DELETE /v1/findings/{id}/remediation`.
     pub remediation_tracking: Arc<dyn RemediationTrackingPort>,
+    /// Audit trail of finding decisions.
+    pub audit_write: Arc<dyn AuditWritePort>,
     /// Audit log search + NDJSON export read port.
     pub audit_query: Arc<dyn AuditQueryPort>,
     /// Audit replay (time-travel) port — backs `GET /v1/audit/replay`
@@ -284,6 +286,9 @@ pub struct AppState {
     /// PENTEST-001 — combined penetration & vulnerability testing
     /// orchestration port. Backs `/v1/pentest/*`.
     pub pentest: Arc<dyn PentestPort>,
+    /// AI test operator: plans, runs and judges test missions on top of
+    /// `pentest`. Backs `/v1/operator/missions`.
+    pub operator: Arc<dyn OperatorPort>,
 
     /// Nav-gap fixes — admin user-listing port. Backs
     /// `GET /v1/admin/users`.

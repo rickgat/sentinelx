@@ -1,5 +1,5 @@
 import { apiGet } from "@/lib/api-client";
-import type { Finding, Page } from "@/lib/types";
+import { BAS_APPROVALS_REQUIRED, groupBasApprovals, type BasApproval } from "@/lib/types";
 
 /**
  * Counts surfaced as pill badges on sidebar items.
@@ -20,72 +20,55 @@ export interface NavBadges {
 
 interface AlertLike {
   status?: string;
-  severity?: string;
 }
 
-interface ApprovalLike {
-  status?: string;
-  decided_at?: string | null;
-}
+/** Findings still to be worked on. */
+const OPEN_FINDINGS = "/v1/findings?limit=200&status=open,triaged";
 
-async function safeCount<T>(
-  path: string,
+async function safeCount(
   token: string,
-  predicate: (item: T) => boolean,
+  path: string,
+  count: (items: ReadonlyArray<never>) => number = (items) => items.length,
 ): Promise<number | undefined> {
   try {
-    const page = await apiGet<Page<T>>(path, token);
-    return page.items.filter(predicate).length;
+    const page = await apiGet<{ items: ReadonlyArray<never> }>(path, token);
+    return count(page.items);
   } catch {
     return undefined;
   }
 }
 
+/** Techniques someone approved that still wait for a second approver. */
+function awaitingApprover(approvals: ReadonlyArray<BasApproval>): number {
+  return groupBasApprovals(approvals).filter((g) => g.length < BAS_APPROVALS_REQUIRED).length;
+}
+
+/** Counts stop at 200, the API's page size. */
 export async function getNavBadges(token: string): Promise<NavBadges> {
-  const [findings, alerts, basApprovals, copilotApprovals] = await Promise.all([
-    safeCount<Finding>(
-      "/v1/findings?limit=500",
-      token,
-      (f) => f.status === "open" || f.status === "triaged" || f.status === "in_progress",
-    ),
-    safeCount<AlertLike>(
-      "/v1/soc/alerts?limit=500",
-      token,
-      (a) => a.status !== "closed" && a.status !== "resolved",
-    ),
-    safeCount<ApprovalLike>(
-      "/v1/bas/approvals?limit=500",
-      token,
-      (a) => a.status === "pending" || (a.decided_at ?? null) === null,
-    ),
-    safeCount<ApprovalLike>(
-      "/v1/copilot/approvals?limit=500",
-      token,
-      (a) => a.status === "pending" || (a.decided_at ?? null) === null,
-    ),
-  ]);
-
-  // Critical count is a second pass over findings so the badge on
-  // /dashboard/findings can highlight the severe-only count. Cheap
-  // enough that a second fetch beats piping raw items through.
-  let findingsCritical: number | undefined;
-  try {
-    const page = await apiGet<Page<Finding>>(
-      "/v1/findings?limit=500&severity=critical",
-      token,
-    );
-    findingsCritical = page.items.filter(
-      (f) => f.status === "open" || f.status === "triaged" || f.status === "in_progress",
-    ).length;
-  } catch {
-    findingsCritical = undefined;
-  }
-
-  return {
-    findingsOpen: findings,
+  const [
+    findingsOpen,
     findingsCritical,
-    socAlertsOpen: alerts,
-    approvalsPending: basApprovals,
-    copilotApprovalsPending: copilotApprovals,
+    socAlertsOpen,
+    approvalsPending,
+    copilotApprovalsPending,
+  ] = await Promise.all([
+    safeCount(token, OPEN_FINDINGS),
+    safeCount(token, `${OPEN_FINDINGS}&severity=critical`),
+    safeCount(
+      token,
+      "/v1/soc/alerts",
+      (alerts: ReadonlyArray<AlertLike>) =>
+        alerts.filter((a) => a.status !== "closed" && a.status !== "resolved").length,
+    ),
+    safeCount(token, "/v1/bas/approvals", awaitingApprover),
+    // Lists pending proposals only.
+    safeCount(token, "/v1/copilot/approvals"),
+  ]);
+  return {
+    findingsOpen,
+    findingsCritical,
+    socAlertsOpen,
+    approvalsPending,
+    copilotApprovalsPending,
   };
 }

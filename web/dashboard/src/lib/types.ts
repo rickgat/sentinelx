@@ -121,3 +121,55 @@ export const COMPLIANCE_FRAMEWORKS = [
 ] as const;
 
 export type ComplianceFramework = (typeof COMPLIANCE_FRAMEWORKS)[number];
+
+/** One approver's sign-off on running a BAS technique in an engagement. */
+export interface BasApproval {
+  engagement_id: string;
+  technique_id: string;
+  approver_email: string;
+  reason: string;
+  recorded_at: string;
+}
+
+/** Distinct approvers a BAS technique needs before it may run. */
+export const BAS_APPROVALS_REQUIRED = 2;
+
+/** Group approvals by engagement and technique. */
+export function groupBasApprovals(
+  approvals: ReadonlyArray<BasApproval>,
+): ReadonlyArray<ReadonlyArray<BasApproval>> {
+  const groups = new Map<string, BasApproval[]>();
+  for (const approval of approvals) {
+    const key = `${approval.engagement_id}::${approval.technique_id}`;
+    groups.set(key, [...(groups.get(key) ?? []), approval]);
+  }
+  return [...groups.values()];
+}
+
+/** One file of an evidence bundle. */
+export interface EvidenceArtifact {
+  id: string;
+  control_id: string;
+  object_key: string;
+  sha256: string;
+  size_bytes: number;
+  collected_at: string;
+}
+
+/** Result of one evidence collection. */
+export interface EvidenceRun {
+  run_id: string;
+  bundle_key: string;
+  bundle_sha256: string;
+  files: number;
+  artifacts: EvidenceArtifact[];
+}
+
+/** A stored evidence bundle. */
+export interface EvidenceBundle {
+  run_id: string;
+  bundle_key: string;
+  bundle_sha256: string;
+  started_at: string;
+  finished_at: string | null;
+}

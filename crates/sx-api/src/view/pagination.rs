@@ -69,6 +69,36 @@ impl PageQuery {
     }
 }
 
+/// `GET /v1/findings` query string.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FindingListQuery {
+    /// Zero-based offset, defaults to 0.
+    pub offset: Option<u64>,
+    /// Page size, defaults to 50, max 200.
+    pub limit: Option<u32>,
+    /// Comma-separated severities to keep.
+    pub severity: Option<String>,
+    /// Comma-separated statuses to keep.
+    pub status: Option<String>,
+    /// Only findings of this engagement.
+    pub engagement_id: Option<String>,
+}
+
+/// `GET /v1/assets` query string.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AssetListQuery {
+    /// Zero-based offset, defaults to 0.
+    pub offset: Option<u64>,
+    /// Page size, defaults to 50, max 200.
+    pub limit: Option<u32>,
+    /// Only assets of this kind.
+    pub kind: Option<String>,
+    /// Only assets from this discovery source.
+    pub source: Option<String>,
+    /// Only assets of this engagement.
+    pub engagement_id: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

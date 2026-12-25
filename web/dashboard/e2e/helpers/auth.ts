@@ -39,6 +39,20 @@ export async function login(
   page: Page,
   credentials: Credentials = TEST_USER,
 ): Promise<void> {
+  await openPasswordForm(page);
+
+  await page.getByLabel("Email").fill(credentials.email);
+  await page.getByLabel("Password").fill(credentials.password);
+
+  await page
+    .getByRole("button", { name: /^Sign in with email/ })
+    .click();
+
+  await page.waitForURL(/\/dashboard(\/|$|\?)/, { timeout: 10_000 });
+}
+
+/** Open `/login` with the email + password form showing. */
+export async function openPasswordForm(page: Page): Promise<void> {
   await page.goto("/login");
 
   // The credentials form is collapsed behind "Advanced sign-in" so SSO stays
@@ -52,15 +66,6 @@ export async function login(
   // The login form is rendered inside a `<Suspense>` boundary, so the email
   // input is the most reliable readiness signal.
   await expect(page.getByLabel("Email")).toBeVisible({ timeout: 5_000 });
-
-  await page.getByLabel("Email").fill(credentials.email);
-  await page.getByLabel("Password").fill(credentials.password);
-
-  await page
-    .getByRole("button", { name: /^Sign in with email/ })
-    .click();
-
-  await page.waitForURL(/\/dashboard(\/|$|\?)/, { timeout: 10_000 });
 }
 
 /**

@@ -362,6 +362,7 @@ mod tests {
     impl ActionExecutor for EchoExec {
         async fn execute(
             &self,
+            _tenant_id: Uuid,
             action: &Action,
             _payload: &serde_json::Value,
         ) -> Result<serde_json::Value, SoarError> {
@@ -416,6 +417,7 @@ mod tests {
                     action: Action::EmitWebhook {
                         topic: "soar.demo".into(),
                         payload: None,
+                        url: None,
                     },
                 },
             ],

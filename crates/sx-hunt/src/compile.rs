@@ -249,7 +249,9 @@ pub fn compile_with_settings(
                 max: MAX_TOP_N,
             });
         }
-        if !column_allowed(&t.by) {
+        let is_aggregate =
+            summarize.is_some_and(|s| s.aggregations.iter().any(|a| a.output_name() == t.by));
+        if !is_aggregate && !column_allowed(&t.by) {
             return Err(CompileError::UnknownColumn(t.by.clone()));
         }
         sql.push_str(" ORDER BY ");

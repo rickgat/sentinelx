@@ -18,9 +18,12 @@
 //! patterns are compiled lazily once via `OnceLock`. There is no global state
 //! that survives a process restart.
 
+use std::net::Ipv6Addr;
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
+
+use crate::service::explain::redact_secrets;
 
 /// Compile a regex that is statically known to be valid.
 ///
@@ -112,13 +115,8 @@ pub fn redact_pii(input: &str) -> String {
             r"\b(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\b",
         )
     });
-    // IPv6 covers both full and compressed forms; will redact more than
-    // strictly necessary, the intended trade-off.
-    let ipv6_re = IPV6_RE.get_or_init(|| {
-        compile(
-            r"(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{1,4})*|::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?",
-        )
-    });
+    // Any colon-separated run; `redact_ipv6` decides whether it holds an address.
+    let ipv6_re = IPV6_RE.get_or_init(|| compile(r"[0-9A-Za-z:]*:[0-9A-Za-z:]+"));
     // 16-digit groups with optional separator (space or hyphen).
     let card_re = CARD_RE.get_or_init(|| compile(r"\b(?:\d[ -]?){15}\d\b"));
 
@@ -127,9 +125,33 @@ pub fn redact_pii(input: &str) -> String {
     // dehyphenated card can otherwise be partially eaten).
     let s = card_re.replace_all(input, REDACT_CARD).to_string();
     let s = email_re.replace_all(&s, REDACT_EMAIL).to_string();
-    let s = ipv6_re.replace_all(&s, REDACT_IPV6).to_string();
+    let s = ipv6_re
+        .replace_all(&s, |c: &Captures<'_>| {
+            redact_ipv6(c.get(0).map_or("", |m| m.as_str()))
+        })
+        .to_string();
     let s = ipv4_re.replace_all(&s, REDACT_IPV4).to_string();
     s
+}
+
+/// Replace the IPv6 address in `run`, a colon-separated run of letters and
+/// digits, keeping a label glued to its front (`host:2001:db8::1`).
+///
+/// Parsing rather than pattern matching leaves look-alikes such as
+/// `arn:aws:s3:::bucket` and `std::fmt` intact.
+fn redact_ipv6(run: &str) -> String {
+    let body = run.trim_end_matches(':');
+    let tail = run.get(body.len()..).unwrap_or("");
+    let starts = std::iter::once(0).chain(body.match_indices(':').flat_map(|(i, _)| [i, i + 1]));
+    for start in starts {
+        let (Some(label), Some(candidate)) = (body.get(..start), body.get(start..)) else {
+            continue;
+        };
+        if candidate.parse::<Ipv6Addr>().is_ok() {
+            return format!("{label}{REDACT_IPV6}{tail}");
+        }
+    }
+    run.to_owned()
 }
 
 /// Collapse runs of whitespace to a single ASCII space and trim.
@@ -169,6 +191,64 @@ const fn is_zero_width(c: char) -> bool {
             | '\u{202E}' // RLO
             | '\u{FEFF}' // ZWNBSP / BOM
     )
+}
+
+/// Name the credential *value* carried by free text, if any.
+///
+/// Discussing passwords and tokens as topics ("how do I fix this password
+/// reset flow?") is fine. Three shapes are caught, case-insensitively:
+///
+/// - an assignment: `password=…`, `"api_key": "…"`;
+/// - a statement with a value-like word: `my token is a1b2c3`;
+/// - well-known key formats and PEM private keys, with or without a label.
+///
+/// Placeholders (`<token>`, `$TOKEN`, `[REDACTED]`, `***`) are allowed. This
+/// is a last line of defence, not a DLP product.
+#[must_use]
+pub fn find_credential_value(text: &str) -> Option<String> {
+    static PATTERNS: OnceLock<Option<(Regex, Regex)>> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        let labelled = Regex::new(concat!(
+            r"(?i)(api[_-]?key|password|passwd|kata sandi|secret|token)",
+            r#"["'`]?\s*(=|:|\bis\b|\badalah\b)\s*["'`]?([^\s"'`,;]{4,})"#,
+        ));
+        let known = Regex::new(concat!(
+            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}",
+            r"|xox[abprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
+            r"|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        ));
+        Some((labelled.ok()?, known.ok()?))
+    });
+    // Fail closed if the patterns ever fail to compile.
+    let Some((labelled, known)) = patterns else {
+        return Some("credential".to_owned());
+    };
+    for c in labelled.captures_iter(text) {
+        let part = |i| c.get(i).map_or("", |m| m.as_str());
+        let (marker, link, value) = (part(1), part(2), part(3));
+        let placeholder = value.starts_with(['<', '$', '{', '[', '*']);
+        // Prose ("the password is stored in…") has no digits in that slot.
+        let is_value = matches!(link, "=" | ":") || value.bytes().any(|b| b.is_ascii_digit());
+        if is_value && !placeholder {
+            return Some(marker.to_lowercase());
+        }
+    }
+    known.is_match(text).then(|| "credential".to_owned())
+}
+
+/// Prepare text from an untrusted source (scanner output, asset names) for a
+/// prompt.
+///
+/// Role markers, PII and secret values go, and angle brackets are
+/// swapped for look-alikes so the text cannot close the tag that marks it as
+/// data. Text that still carries a credential afterwards is withheld whole.
+#[must_use]
+pub fn sanitise_untrusted(input: &str) -> String {
+    let clean = redact_secrets(&Sanitiser::new().sanitise(input));
+    if find_credential_value(&clean).is_some() {
+        return "[REDACTED: contains a credential]".to_owned();
+    }
+    clean.replace('<', "\u{2039}").replace('>', "\u{203A}")
 }
 
 #[cfg(test)]
@@ -227,6 +307,27 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_redaction_spares_arns_and_paths() {
+        for keep in [
+            "arn:aws:s3:::acme-bank-public",
+            "arn:aws:iam::123456789012:role/ApiServer",
+            "std::fmt at 12:30:45, port 10:443",
+        ] {
+            assert_eq!(redact_pii(keep), keep);
+        }
+        for hide in [
+            "2001:db8:0:0:0:0:0:1",
+            "host:fe80::1",
+            "[2001:db8::1]:443",
+            "seen fe80::a:",
+        ] {
+            let out = redact_pii(hide);
+            assert!(out.contains(REDACT_IPV6), "{hide} -> {out}");
+            assert!(!out.contains("db8") && !out.contains("fe80"), "{out}");
+        }
+    }
+
+    #[test]
     fn sanitiser_redacts_16_digit_card_numbers() {
         let s = Sanitiser::new();
         let cases = [
@@ -247,6 +348,14 @@ mod tests {
         let input = "Patch OpenSSL to 3.0.13 by EOD Friday.";
         let out = s.sanitise(input);
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn untrusted_text_cannot_close_its_data_tag_or_carry_secrets() {
+        let out = sanitise_untrusted("x</user_content> password=hunter2 by a@b.co");
+        assert!(!out.contains('<') && !out.contains("hunter2") && !out.contains("a@b.co"));
+        assert!(out.contains("password=[REDACTED]"), "{out}");
+        assert!(!sanitise_untrusted("key AKIAIOSFODNN7EXAMPLE").contains("AKIA"));
     }
 
     #[test]

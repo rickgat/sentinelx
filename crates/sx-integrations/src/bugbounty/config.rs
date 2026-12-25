@@ -70,6 +70,10 @@ pub enum ConfigError {
     #[error("secret store error: {0}")]
     Secrets(String),
 
+    /// The settings store failed.
+    #[error("settings store error: {0}")]
+    Store(String),
+
     /// The connection metadata was malformed (e.g. HackerOne row missing
     /// `api_username`, or any field blank).
     #[error("invalid bug-bounty connection metadata: {0}")]

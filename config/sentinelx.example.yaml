@@ -11,6 +11,9 @@ server:
   # Production: must allow in-flight requests to drain before SIGTERM completes.
   shutdown_timeout: 30
   request_timeout: 30
+  # Applies only to copilot chat, finding analysis and pentest runs, which
+  # wait on a language model or on scanners.
+  long_request_timeout: 600
   max_body_bytes: 1048576
   rate_limit:
     limit_per_minute: 600
@@ -133,6 +136,19 @@ engagement:
     - kind: "regex"
       value: "^.*\\.mil$"
       reason: "military domains require explicit authorization"
+  # Proof of control: refuse to activate an engagement until every domain in
+  # scope publishes the TXT record shown by
+  # GET /v1/engagements/{id}/domain-verification. Off when omitted; keep it on
+  # wherever tenants choose their own targets.
+  #   SENTINELX__ENGAGEMENT__DOMAIN_VERIFICATION__HMAC_KEY — key override
+  domain_verification:
+    required: true
+    # At least 32 bytes. Rotating it invalidates published records.
+    hmac_key: "CHANGE_ME_TO_AT_LEAST_32_RANDOM_BYTES"
+    resolvers: ["1.1.1.1:53", "9.9.9.9:53"]
+    # DNS cannot prove control of an address, so public IP / CIDR targets are
+    # refused unless you accept them here. Private ranges always pass.
+    allow_public_ip_targets: false
 
 iam:
   password:
@@ -216,12 +232,16 @@ anti_abuse:
   agent_threshold: 5              # > 5 distinct UAs from one IP fires
 
 ai_copilot:
-  # Anthropic Claude credentials for the remediation copilot.
-  # Disabled by default so a freshly cloned checkout never reaches
-  # api.anthropic.com. Flip `enabled: true` and supply `api_key` to wire
-  # in `sx-remediation`'s RealClaudeClient pointed at
-  # https://api.anthropic.com/v1/messages. `model`, `max_tokens`, and
-  # `temperature` keep their listed defaults when omitted.
+  # Language model behind the copilot chat, finding analysis and remediation.
+  # Disabled by default, so a fresh checkout contacts no model.
+  #
+  # provider: "anthropic" — Anthropic Messages API; needs `api_key`.
+  # provider: "ollama"    — a self-hosted Ollama server. No key; prompts and
+  #                         finding data stay on your own infrastructure:
+  #   provider: "ollama"
+  #   base_url: "http://127.0.0.1:11434"   # default
+  #   model: "qwen3.5:9b"                  # must already be pulled
+  #   request_timeout_secs: 120            # raise for slow hardware
   #
   # Secret env-var overrides (preferred — never commit the key to a file):
   #   SENTINELX__AI_COPILOT__API_KEY  — overrides `ai_copilot.api_key`
@@ -231,6 +251,7 @@ ai_copilot:
   # when the remediation crate writes the `x-api-key` header on outbound
   # requests.
   enabled: false
+  provider: "anthropic"
   api_key: ""
   model: "claude-3-5-sonnet-latest"
   max_tokens: 1024
@@ -250,6 +271,30 @@ ai_copilot:
   #     # `{PROMPT}` is replaced with the JSON-escaped probe (quotes included):
   #     request_template: '{"model":"gpt-4o","messages":[{"role":"user","content":{PROMPT}}]}'
   #     response_pointer: "/choices/0/message/content"   # RFC-6901 JSON pointer
+
+code_scan:
+  # Trivy (dependencies, IaC, committed secrets) and Semgrep (static
+  # analysis) for the pentest `code_cloud` phase. Both binaries must be on
+  # the monolith's PATH. Place sources under <root>/<tenant_id>/; a run names
+  # a path relative to that directory.
+  enabled: false
+  # root: "/srv/sentinelx/code"
+  # Registry ruleset, or a local rules path for air-gapped installs. Rules
+  # are downloaded; source code is never uploaded.
+  semgrep_config: "p/default"
+  timeout_secs: 240
+
+smtp:
+  # Outbound e-mail for scheduled reports, sign-up verification and password
+  # reset. While disabled those features refuse with an explanation.
+  enabled: false
+  # host: "smtp.example.com"
+  # port: 587
+  # security: starttls      # starttls | tls | none (none: local relay only)
+  # username: ""
+  # password: ""            # SENTINELX__SMTP__PASSWORD
+  # from: "SentinelX <no-reply@example.com>"
+  # dashboard_url: "https://sentinelx.example.com"
 
 github:
   # GitHub credentials for the autonomy auto-remediation PR generator.

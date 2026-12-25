@@ -1,12 +1,7 @@
 //! Report-rendering DTOs.
 //!
-//! PDF payloads are intentionally large; the HTTP layer never embeds a
-//! base64-encoded PDF into the JSON envelope. For `executive_pdf`,
-//! `technical_pdf` and `diff_pdf`, `inline_payload` is always `None` and
-//! the caller is expected to follow up with a download endpoint. For the
-//! text-like formats (`sarif`, `stix`, `csv`), `inline_payload` carries
-//! the base64 payload so the caller can render the artifact in a single
-//! round trip.
+//! Every format, PDFs included, comes back base64-encoded in
+//! `inline_payload`, so one call yields the finished file.
 
 use serde::{Deserialize, Serialize};
 use validator::Validate;
@@ -35,7 +30,7 @@ pub struct ReportRenderResponseView {
     pub mime_type: String,
     /// Byte count of the rendered artifact.
     pub byte_count: usize,
-    /// Base64-encoded payload — present only for SARIF/STIX/CSV formats.
+    /// Base64-encoded artifact.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_payload: Option<String>,
 }

@@ -131,6 +131,30 @@ async function refreshSxAccessToken(
   }
 }
 
+/**
+ * Revoke the backend session behind `accessToken`. Best-effort: signing out
+ * locally must still succeed while the API is unreachable.
+ */
+async function revokeSxSession(accessToken: string, sxApiBase: string): Promise<void> {
+  try {
+    const res = await fetch(`${sxApiBase}/v1/auth/logout`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: "{}",
+      cache: "no-store",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      console.error(`sign-out: backend session not revoked (HTTP ${res.status})`);
+    }
+  } catch (err) {
+    console.error("sign-out: backend session not revoked", err);
+  }
+}
+
 export function buildAuthConfig(): NextAuthConfig {
   const env = getServerEnv();
   const sxApiBase = publicEnv.NEXT_PUBLIC_SX_API_URL.replace(/\/$/, "");
@@ -361,6 +385,17 @@ export function buildAuthConfig(): NextAuthConfig {
           session.error = token.error;
         }
         return session;
+      },
+    },
+    events: {
+      // Clearing the cookie only forgets the tokens; the backend must revoke
+      // the session or a copied refresh token would keep working.
+      async signOut(message) {
+        const token = "token" in message ? message.token : null;
+        if (typeof token?.sxAccessToken !== "string") {
+          return;
+        }
+        await revokeSxSession(token.sxAccessToken, sxApiBase);
       },
     },
     pages: {

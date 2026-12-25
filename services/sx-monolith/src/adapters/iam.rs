@@ -7,8 +7,8 @@
 //! - [`InMemoryUserRepository`] and `InMemoryTracker` used until a real
 //!   persistence layer is bolted on; the Postgres-backed
 //!   [`PgIamUserRepository`] swaps in when `database.enabled = true`.
-//! - [`InMemorySessionRevoker`] backs [`LogoutPort`]: revoked `jti`s are
-//!   stored in process memory and checked by an outer validator wrapper.
+//! - [`SessionRevoker`] backs [`LogoutPort`]: revoked sessions are checked by
+//!   the validator and refresh adapters (see `session_revoker`).
 //!
 //! ## Repository abstraction
 //!
@@ -19,7 +19,7 @@
 //! generics monomorphised against a single concrete type while still
 //! letting the composition root choose between back-ends at boot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -40,13 +40,17 @@ use sx_iam::controller::{
     AuthenticateUserUseCase, IssueTokenUseCase, RefreshTokenUseCase, ValidateTokenUseCase,
 };
 use sx_iam::domain::{Role, TenantId, User, UserId};
+use sx_iam::model::claims::TokenType;
 use sx_iam::model::Credentials;
 use sx_iam::port::UserRepository;
+use sx_iam::service::builtin_role::builtin_role;
 use sx_iam::service::{
     Argon2idHasher, AttemptKey, JwtIssuer, JwtValidator, LoginAttemptTracker, StaticKeyResolver,
-    SystemClock,
+    SystemClock, TokenValidator,
 };
 use sx_iam::IamError;
+
+use crate::adapters::session_revoker::{SessionRevoker, REFRESH_REUSE_GRACE_SECS};
 
 type SharedAuth = AuthenticateUserUseCase<MonolithUserRepo, Argon2idHasher, DynTrackerWrapper>;
 
@@ -187,6 +191,8 @@ pub(crate) fn build(
     });
     let refresh_adapter = Arc::new(RefreshAdapter {
         refresh: Arc::new(refresh_uc),
+        validate: Arc::clone(&validator),
+        revoked: Arc::clone(&revoked),
     });
     let logout_adapter = Arc::new(LogoutAdapter {
         revoked: Arc::clone(&revoked),
@@ -284,8 +290,7 @@ pub(crate) fn seed_bootstrap_admin(
 ///
 /// Mirrors [`seed_bootstrap_admin`] in shape — same tenant, same
 /// idempotency contract, same repository-agnostic signature — but
-/// grants an `analyst` role with the read-only permission set the
-/// dashboard exercises in the Playwright e2e suite (L1-FU1).
+/// grants the built-in `analyst` role.
 ///
 /// Caller MUST verify both `cfg.analyst_email` and
 /// `cfg.analyst_password_phc` are `Some` before invoking; the function
@@ -295,8 +300,6 @@ pub(crate) fn seed_bootstrap_analyst(
     users: &dyn UserRepository,
     cfg: &sx_config::schema::bootstrap::BootstrapConfig,
 ) -> anyhow::Result<()> {
-    use sx_iam::domain::{Permission, Role, RoleId};
-
     let (Some(analyst_email), Some(analyst_phc)) = (
         cfg.analyst_email.as_ref(),
         cfg.analyst_password_phc.as_ref(),
@@ -311,27 +314,8 @@ pub(crate) fn seed_bootstrap_analyst(
         .admin_tenant_id
         .map_or_else(TenantId::new, TenantId::from_uuid);
 
-    // Analyst role: dashboard read-only surface area. The dashboard's
-    // admin specs separately exercise the `admin` user, so the analyst
-    // doesn't need wildcard permissions — `findings:read` +
-    // `engagements:read` cover the navigation / list specs that
-    // `analyst@sentinelx.dev` drives in e2e.
-    let perms = [
-        "findings:read",
-        "engagements:read",
-        "assets:read",
-        "dashboard:read",
-    ]
-    .into_iter()
-    .map(Permission::parse)
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| anyhow::anyhow!("seed: invalid analyst permission: {e}"))?;
-    let role = Role {
-        id: RoleId::new(),
-        tenant_id,
-        name: "analyst".to_string(),
-        permissions: perms,
-    };
+    let role = builtin_role("analyst", tenant_id)
+        .ok_or_else(|| anyhow::anyhow!("seed: analyst role is not defined"))?;
 
     let now = time::OffsetDateTime::now_utc();
     let user = User {
@@ -496,10 +480,17 @@ struct ValidatorAdapter {
 impl ValidateTokenPort for ValidatorAdapter {
     async fn validate(&self, token: &str) -> Result<sx_iam::model::claims::AccessClaims, IamError> {
         let claims = self.validate.execute(token)?;
-        if self.revoked.is_revoked(&claims.jti).await {
-            return Err(IamError::InvalidToken);
+        match self.revoked.any_revoked(&[&claims.jti, &claims.sid]).await {
+            Ok(false) => Ok(claims),
+            Ok(true) => Err(IamError::InvalidToken),
+            // Fail open: a briefly unreachable store must not reject every
+            // request. Access tokens are short-lived, and the refresh path
+            // below fails closed, so the exposure is bounded.
+            Err(e) => {
+                tracing::warn!(target: "adapters.iam", error = %e, "revocation check failed; failing open");
+                Ok(claims)
+            }
         }
-        Ok(claims)
     }
 }
 
@@ -507,11 +498,35 @@ impl ValidateTokenPort for ValidatorAdapter {
 
 struct RefreshAdapter {
     refresh: Arc<SharedRefresh>,
+    validate: Arc<JwtValidator<StaticKeyResolver>>,
+    revoked: Arc<dyn SessionRevoker>,
 }
 
 #[async_trait]
 impl RefreshTokenPort for RefreshAdapter {
     async fn refresh(&self, refresh_token: &str) -> Result<TokenView, IamError> {
+        let claims = self.validate.validate(refresh_token)?;
+        if claims.token_type != TokenType::Refresh
+            || self
+                .revoked
+                .any_revoked(&[&claims.jti, &claims.sid])
+                .await?
+        {
+            return Err(IamError::InvalidToken);
+        }
+        if let Some(age) = self.revoked.redeem_refresh(&claims.jti).await? {
+            if age > REFRESH_REUSE_GRACE_SECS {
+                tracing::warn!(
+                    target: "audit.iam.refresh",
+                    sid = %claims.sid,
+                    tenant_id = %claims.tenant_id,
+                    age_secs = age,
+                    "refresh token replayed; revoking the session",
+                );
+                self.revoked.revoke(&claims.sid).await?;
+                return Err(IamError::InvalidToken);
+            }
+        }
         let token = self
             .refresh
             .execute(RefreshTokenInput {
@@ -530,7 +545,9 @@ struct LogoutAdapter {
 
 #[async_trait]
 impl LogoutPort for LogoutAdapter {
-    async fn revoke(&self, jti: &str) -> Result<(), IamError> {
+    async fn revoke(&self, jti: &str, sid: &str) -> Result<(), IamError> {
+        // The session first: it is what stops the refresh token.
+        self.revoked.revoke(sid).await?;
         self.revoked.revoke(jti).await
     }
 }
@@ -802,58 +819,61 @@ async fn pg_load_user_roles(
         .collect())
 }
 
+/// Insert `role` with its permissions, or add the missing permissions to the
+/// tenant's existing role of that name. Returns the stored role id. Runs in
+/// an already-open, tenant-scoped transaction.
+pub(crate) async fn pg_upsert_role(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: TenantId,
+    role: &Role,
+) -> Result<uuid::Uuid, IamError> {
+    let role_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO roles (id, tenant_id, name, description, is_system, created_at) \
+         VALUES ($1, $2, $3, '', FALSE, now()) \
+         ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name \
+         RETURNING id",
+    )
+    .bind(role.id.as_uuid())
+    .bind(tenant_id.as_uuid())
+    .bind(&role.name)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| IamError::internal(format!("pg upsert role: {e}")))?;
+
+    // Sorted, so concurrent upserts take the row locks in the same order.
+    let mut names: Vec<String> = role.permissions.iter().map(ToString::to_string).collect();
+    names.sort();
+    names.dedup();
+    sqlx::query(
+        "INSERT INTO permissions (id, name, description) \
+         SELECT gen_random_uuid(), n, '' FROM unnest($1::text[]) AS n \
+         ON CONFLICT (name) DO NOTHING",
+    )
+    .bind(&names)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| IamError::internal(format!("pg upsert permissions: {e}")))?;
+    sqlx::query(
+        "INSERT INTO role_permissions (role_id, permission_id) \
+         SELECT $1, id FROM permissions WHERE name = ANY($2) ON CONFLICT DO NOTHING",
+    )
+    .bind(role_id)
+    .bind(&names)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| IamError::internal(format!("pg link role_permissions: {e}")))?;
+    Ok(role_id)
+}
+
 /// Persist a user's roles + permissions + links, within an already-open,
-/// tenant-scoped (RLS GUC applied) transaction. Idempotent: roles upsert on
-/// `(tenant_id, name)`, permissions on `name`, and both link tables use
-/// `ON CONFLICT DO NOTHING`. This is what lets the bootstrap admin's `*:*`
-/// role (and any seeded role) survive into the Postgres deployment.
+/// tenant-scoped (RLS GUC applied) transaction. Idempotent. This is what lets
+/// the bootstrap admin's `*:*` role survive into the Postgres deployment.
 async fn pg_persist_user_roles(
     tx: &mut Transaction<'_, Postgres>,
     user: &User,
 ) -> Result<(), IamError> {
     for role in &user.roles {
-        let role_row = sqlx::query(
-            "INSERT INTO roles (id, tenant_id, name, description, is_system, created_at) \
-             VALUES ($1, $2, $3, '', FALSE, now()) \
-             ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name \
-             RETURNING id",
-        )
-        .bind(role.id.as_uuid())
-        .bind(user.tenant_id.as_uuid())
-        .bind(&role.name)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| IamError::internal(format!("pg upsert role: {e}")))?;
-        let role_id: uuid::Uuid = role_row
-            .try_get("id")
-            .map_err(|e| IamError::internal(format!("decode upserted role id: {e}")))?;
-
-        for perm in &role.permissions {
-            let perm_row = sqlx::query(
-                "INSERT INTO permissions (id, name, description) \
-                 VALUES (gen_random_uuid(), $1, '') \
-                 ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
-                 RETURNING id",
-            )
-            .bind(perm.to_string())
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|e| IamError::internal(format!("pg upsert permission: {e}")))?;
-            let perm_id: uuid::Uuid = perm_row
-                .try_get("id")
-                .map_err(|e| IamError::internal(format!("decode upserted perm id: {e}")))?;
-
-            sqlx::query(
-                "INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2) \
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(role_id)
-            .bind(perm_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| IamError::internal(format!("pg link role_permission: {e}")))?;
-        }
-
+        let role_id = pg_upsert_role(tx, user.tenant_id, role).await?;
         sqlx::query(
             "INSERT INTO user_roles (tenant_id, user_id, role_id, assigned_at) \
              VALUES ($1, $2, $3, now()) ON CONFLICT DO NOTHING",
@@ -866,6 +886,52 @@ async fn pg_persist_user_roles(
         .map_err(|e| IamError::internal(format!("pg link user_role: {e}")))?;
     }
     Ok(())
+}
+
+impl PgIamUserRepository {
+    /// Users of `tenant_id` with their roles, ordered by id.
+    async fn list_for_tenant(
+        &self,
+        tenant_id: TenantId,
+        limit: u32,
+        offset: u64,
+    ) -> Result<Vec<User>, IamError> {
+        let err = |e: sqlx::Error| IamError::internal(format!("pg list users: {e}"));
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        sqlx::query("SELECT set_config('app.current_tenant_id', $1, true)")
+            .bind(tenant_id.as_uuid().to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        sqlx::query(&format!(
+            "SET LOCAL statement_timeout = {}",
+            self.bounded_timeout()
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?;
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, email::text AS email, password_hash, is_active, \
+                    created_at, updated_at \
+             FROM users WHERE tenant_id = $1 ORDER BY id LIMIT $2 OFFSET $3",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(i64::from(limit))
+        .bind(i64::try_from(offset).unwrap_or(i64::MAX))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(err)?;
+        let mut users = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut user = pg_row_to_iam_user(row)?;
+            user.created_at = row.try_get("created_at").map_err(err)?;
+            user.updated_at = row.try_get("updated_at").map_err(err)?;
+            user.roles = pg_load_user_roles(&mut tx, tenant_id, user.id).await?;
+            users.push(user);
+        }
+        tx.commit().await.map_err(err)?;
+        Ok(users)
+    }
 }
 
 #[async_trait]
@@ -1130,12 +1196,6 @@ impl MonolithUserRepo {
     /// List active users for a tenant, capped at `limit` rows after
     /// skipping the first `offset`. Used by the admin-user list HTTP
     /// surface (`GET /v1/admin/users`).
-    ///
-    /// The in-memory flavour iterates the local map; the Postgres flavour
-    /// returns an empty vector for now — wiring a `SELECT … LIMIT $1
-    /// OFFSET $2` lands when the production deploy phase adds the
-    /// per-tenant index. Callers should treat the response as a
-    /// best-effort projection.
     pub(crate) async fn list_for_tenant(
         &self,
         tenant_id: TenantId,
@@ -1144,7 +1204,7 @@ impl MonolithUserRepo {
     ) -> Result<Vec<User>, IamError> {
         match self {
             Self::InMemory(r) => r.list_for_tenant(tenant_id, limit, offset).await,
-            Self::Postgres(_) => Ok(Vec::new()),
+            Self::Postgres(r) => r.list_for_tenant(tenant_id, limit, offset).await,
         }
     }
 }
@@ -1228,41 +1288,6 @@ impl LoginAttemptTracker for InMemoryTracker {
             .map_err(|_| IamError::internal("tracker poisoned"))?;
         g.remove(key);
         Ok(())
-    }
-}
-
-/// In-memory revocation set keyed by JWT `jti`. A Redis impl would back this
-/// across instances; here we accept single-process semantics.
-/// Session-revocation store: holds the `jti` of every logged-out / revoked
-/// access token so [`ValidateTokenPort`] rejects it before its natural
-/// expiry. It is a request hot path (checked on every token validation), so
-/// the durable backend is Redis (survives a monolith restart, shared across
-/// instances); the in-memory impl below is the single-process dev fallback
-/// and loses its set on restart.
-#[async_trait]
-pub(crate) trait SessionRevoker: Send + Sync + std::fmt::Debug {
-    /// Mark `jti` revoked.
-    async fn revoke(&self, jti: &str) -> Result<(), IamError>;
-    /// Whether `jti` has been revoked.
-    async fn is_revoked(&self, jti: &str) -> bool;
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct InMemorySessionRevoker {
-    jtis: Mutex<HashSet<String>>,
-}
-
-#[async_trait]
-impl SessionRevoker for InMemorySessionRevoker {
-    async fn revoke(&self, jti: &str) -> Result<(), IamError> {
-        if let Ok(mut g) = self.jtis.lock() {
-            g.insert(jti.to_owned());
-        }
-        Ok(())
-    }
-
-    async fn is_revoked(&self, jti: &str) -> bool {
-        self.jtis.lock().is_ok_and(|g| g.contains(jti))
     }
 }
 
@@ -1515,12 +1540,14 @@ mod tests {
             .connect(&url)
             .await
             .expect("connect to test postgres");
-        let repo = PgIamUserRepository::new(pool, 5_000);
-
-        // Seed a user under tenant A. We mint a tenant id locally; the
-        // outer migration is expected to allow `INSERT` once we set the
-        // tenant GUC (which `create` does).
         let tenant_a = TenantId::new();
+        sqlx::query("INSERT INTO tenants (id, name, slug, tier) VALUES ($1, 'a', $2, 'starter')")
+            .bind(tenant_a.as_uuid())
+            .bind(format!("rls-{}", tenant_a.as_uuid()))
+            .execute(&pool)
+            .await
+            .expect("seed tenant");
+        let repo = PgIamUserRepository::new(pool, 5_000);
         let tenant_b = TenantId::new();
         let user_id = UserId::new();
         let now = time::OffsetDateTime::now_utc();
@@ -1633,6 +1660,15 @@ mod tests {
     /// Build a minimal `IamBundle` against an in-memory user + tracker
     /// and pre-seed one user with the password `hunter2`.
     async fn build_test_bundle(tenant: TenantId, email: &str) -> (IamBundle, String) {
+        let revoked = crate::adapters::session_revoker::InMemorySessionRevoker::default();
+        build_test_bundle_with(tenant, email, Arc::new(revoked)).await
+    }
+
+    async fn build_test_bundle_with(
+        tenant: TenantId,
+        email: &str,
+        revoked: Arc<dyn SessionRevoker>,
+    ) -> (IamBundle, String) {
         use sx_iam::config::{
             IamConfig as IamCfg, JwtAlgorithm, JwtConfig as JwtCfg, LockoutPolicy,
             PasswordConfig as PwCfg, WebauthnConfig as WebauthnCfg,
@@ -1665,15 +1701,8 @@ mod tests {
             webauthn: WebauthnCfg::default(),
         };
         let users = Arc::new(MonolithUserRepo::in_memory());
-        let bundle = build(
-            &cfg,
-            Duration::from_secs(900),
-            None,
-            None,
-            users,
-            Arc::new(InMemorySessionRevoker::default()),
-        )
-        .expect("test bundle build must succeed");
+        let bundle = build(&cfg, Duration::from_secs(900), None, None, users, revoked)
+            .expect("test bundle build must succeed");
 
         // Seed a user with `hunter2` under the supplied tenant. The
         // `hash` method lives on the `PasswordHasher` trait imported
@@ -1811,5 +1840,92 @@ mod tests {
         // RBA must not have been consulted — the engine only sees
         // attempts that already passed the credential check.
         assert!(rba.last_input.lock().unwrap().is_none());
+    }
+
+    async fn login(bundle: &IamBundle, tenant: TenantId) -> TokenView {
+        bundle
+            .authn
+            .authenticate(auth_input(tenant, "s@acme.test"))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn logout_ends_the_whole_session() {
+        let tenant = TenantId::new();
+        let (bundle, _) = build_test_bundle(tenant, "s@acme.test").await;
+        let ended = login(&bundle, tenant).await;
+        let other = login(&bundle, tenant).await;
+        let claims = bundle
+            .token_validator
+            .validate(&ended.access_token)
+            .await
+            .unwrap();
+        bundle
+            .logout
+            .revoke(&claims.jti, &claims.sid)
+            .await
+            .unwrap();
+
+        assert!(bundle
+            .token_validator
+            .validate(&ended.access_token)
+            .await
+            .is_err());
+        assert!(bundle.refresh.refresh(&ended.refresh_token).await.is_err());
+        assert!(bundle.refresh.refresh(&other.refresh_token).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn parallel_refreshes_with_one_token_are_accepted() {
+        let tenant = TenantId::new();
+        let (bundle, _) = build_test_bundle(tenant, "s@acme.test").await;
+        let session = login(&bundle, tenant).await;
+        assert!(bundle.refresh.refresh(&session.refresh_token).await.is_ok());
+        assert!(bundle.refresh.refresh(&session.refresh_token).await.is_ok());
+        // An access token is not a refresh token.
+        assert!(bundle.refresh.refresh(&session.access_token).await.is_err());
+    }
+
+    /// Reports every refresh token as redeemed longer ago than the grace.
+    #[derive(Debug, Default)]
+    struct RedeemedLongAgo(crate::adapters::session_revoker::InMemorySessionRevoker);
+
+    #[async_trait]
+    impl SessionRevoker for RedeemedLongAgo {
+        async fn revoke(&self, id: &str) -> Result<(), IamError> {
+            self.0.revoke(id).await
+        }
+
+        async fn any_revoked(&self, ids: &[&str]) -> Result<bool, IamError> {
+            self.0.any_revoked(ids).await
+        }
+
+        async fn redeem_refresh(&self, _jti: &str) -> Result<Option<i64>, IamError> {
+            Ok(Some(REFRESH_REUSE_GRACE_SECS + 1))
+        }
+    }
+
+    #[tokio::test]
+    async fn late_replay_of_a_refresh_token_ends_the_session() {
+        let tenant = TenantId::new();
+        let revoked = Arc::new(RedeemedLongAgo::default());
+        let (bundle, _) = build_test_bundle_with(tenant, "s@acme.test", revoked).await;
+        let session = login(&bundle, tenant).await;
+        assert!(bundle
+            .token_validator
+            .validate(&session.access_token)
+            .await
+            .is_ok());
+        assert!(bundle
+            .refresh
+            .refresh(&session.refresh_token)
+            .await
+            .is_err());
+        assert!(bundle
+            .token_validator
+            .validate(&session.access_token)
+            .await
+            .is_err());
     }
 }

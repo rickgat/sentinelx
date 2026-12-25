@@ -207,6 +207,7 @@ const TUTORIALS: ReadonlyArray<MenuTutorial> = [
     ],
     inputs: [
       "`POST /api/safety/trip` — body `{ reason: string }`.",
+      "`GET /api/safety` — current state; `DELETE /api/safety` — request or confirm the release (two different people).",
       "Reset is admin-only via the CLI (`sx safety reset`).",
     ],
     outputs: [

@@ -54,7 +54,7 @@ test.describe("QC-RERUN-2026-06-25 edge cases", () => {
     request,
   }) => {
     const response = await request.post(
-      "http://127.0.0.1:8080/v1/auth/login",
+      `${process.env.E2E_API_URL ?? "http://127.0.0.1:8080"}/v1/auth/login`,
       {
         headers: {
           "Content-Type": "application/json",

@@ -167,7 +167,7 @@ impl DagExecutor {
                 }
                 Node::Action { action, .. } => {
                     let detail = match self
-                        .dispatch_action(node.id(), action, &trigger_payload)
+                        .dispatch_action(workflow.tenant_id, node.id(), action, &trigger_payload)
                         .await
                     {
                         Ok(d) => {
@@ -279,6 +279,7 @@ impl DagExecutor {
     /// Dispatch one action node through its registry entry.
     async fn dispatch_action(
         &self,
+        tenant_id: Uuid,
         node_id: &str,
         action: &Action,
         trigger_payload: &serde_json::Value,
@@ -292,7 +293,7 @@ impl DagExecutor {
                 reason: format!("no executor registered for action kind `{kind}`"),
             })?;
         executor
-            .execute(action, trigger_payload)
+            .execute(tenant_id, action, trigger_payload)
             .await
             .map_err(|e| SoarError::ActionFailed {
                 node_id: node_id.to_owned(),
@@ -309,6 +310,7 @@ impl DagExecutor {
         branches: &[String],
         trigger_payload: &serde_json::Value,
     ) -> Vec<ActionResult> {
+        let tenant_id = workflow.tenant_id;
         let mut futs = Vec::with_capacity(branches.len());
         for b in branches {
             let Some(node) = workflow.definition.node(b) else {
@@ -333,7 +335,7 @@ impl DagExecutor {
                     Node::Action { id, action } => {
                         let exec_opt = registry.get(action.kind());
                         match exec_opt {
-                            Some(ex) => match ex.execute(action, &payload).await {
+                            Some(ex) => match ex.execute(tenant_id, action, &payload).await {
                                 Ok(detail) => ActionResult {
                                     node_id: id.clone(),
                                     kind: action.kind().to_owned(),
@@ -440,6 +442,7 @@ mod tests {
     impl ActionExecutor for RecExec {
         async fn execute(
             &self,
+            _tenant_id: Uuid,
             action: &Action,
             _payload: &serde_json::Value,
         ) -> Result<serde_json::Value, SoarError> {
@@ -496,6 +499,7 @@ mod tests {
                     action: Action::EmitWebhook {
                         topic: "soar.demo".into(),
                         payload: None,
+                        url: None,
                     },
                 },
             ],

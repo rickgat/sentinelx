@@ -68,7 +68,7 @@ impl TrivyScanner {
             .arg("json")
             .arg("--quiet")
             .arg("--scanners")
-            .arg("vuln,misconfig")
+            .arg("vuln,misconfig,secret")
             .arg("--severity")
             .arg("UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL")
             .arg(target);
@@ -121,6 +121,13 @@ pub fn parse_trivy_json(bytes: &[u8]) -> Vec<ScannerFinding> {
                 }
             }
         }
+        if let Some(secrets) = result.get("Secrets").and_then(Value::as_array) {
+            for s in secrets {
+                if let Some(f) = parse_secret(s, &target) {
+                    out.push(f);
+                }
+            }
+        }
     }
     out
 }
@@ -152,6 +159,32 @@ fn parse_vulnerability(v: &Value, target: &str) -> Option<ScannerFinding> {
             Some(target.to_owned())
         },
         line: None,
+        rule_id: Some(id.to_owned()),
+    })
+}
+
+/// Map one hard-coded-secret hit. The matched text (`Match` / `Code`) is
+/// deliberately dropped so secret material never reaches a finding.
+fn parse_secret(s: &Value, target: &str) -> Option<ScannerFinding> {
+    let id = s.get("RuleID").and_then(Value::as_str)?;
+    let severity = s
+        .get("Severity")
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN");
+    let title = s.get("Title").and_then(Value::as_str).unwrap_or(id);
+    Some(ScannerFinding {
+        id: id.to_owned(),
+        severity: Severity::from_token(severity),
+        title: format!("Hard-coded secret: {title}"),
+        description: "A credential is committed to the source tree. Revoke and rotate it, then \
+                      load it from a secret store; deleting the line does not remove it from \
+                      version history."
+            .to_owned(),
+        file_path: (!target.is_empty()).then(|| target.to_owned()),
+        line: s
+            .get("StartLine")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
         rule_id: Some(id.to_owned()),
     })
 }
@@ -209,6 +242,18 @@ mod tests {
         // empty PATH so we can assert without mutating process env.
         use crate::scanner::wrappers::detect_in;
         assert!(detect_in("trivy", "").is_none());
+    }
+
+    #[test]
+    fn secret_hits_are_reported_without_the_secret() {
+        let payload = br#"{"Results":[{"Target":"app.env","Class":"secret","Secrets":[
+          {"RuleID":"aws-access-key-id","Severity":"CRITICAL","Title":"AWS Access Key ID",
+           "StartLine":4,"Match":"KEY=SENSITIVE-VALUE"}]}]}"#;
+        let found = parse_trivy_json(payload);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].severity, Severity::Critical);
+        assert_eq!(found[0].line, Some(4));
+        assert!(!format!("{found:?}").contains("SENSITIVE-VALUE"));
     }
 
     #[test]

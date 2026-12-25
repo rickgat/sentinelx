@@ -1,7 +1,9 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { MessageSquareCode } from "lucide-react";
+import ReactMarkdown from "react-markdown";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -14,21 +16,14 @@ import {
 } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 
-/**
- * Prompt-collapsing strategy
- * --------------------------
- * The sx-api `POST /v1/copilot/chat` route is single-turn: it accepts one
- * `prompt` string and bounds it to 4000 chars (see CopilotChatRequest in
- * `sx-api/src/view/copilot_view.rs`). To stay within that contract while
- * still giving the model a little local context, we collapse the on-screen
- * transcript by emitting the trailing N turns (most recent first preserved
- * order) as a short labelled block followed by the freshly submitted user
- * line. If the rendered block would exceed `PROMPT_BUDGET_CHARS`, older
- * turns are dropped until it fits. In practice the typical submission
- * carries only the user's current line because most sessions begin empty.
- */
-const MAX_CONTEXT_TURNS = 6;
-const PROMPT_BUDGET_CHARS = 3500;
+/** Earlier turns sent with each question; sx-api trims them to its budget. */
+const MAX_HISTORY_TURNS = 8;
+
+const EXAMPLES = [
+  "Temuan mana yang harus saya perbaiki dulu, dan kenapa?",
+  "Aset mana yang paling berisiko?",
+  "How do I fix the top finding and verify the fix?",
+];
 
 type Role = "user" | "assistant";
 
@@ -37,10 +32,27 @@ interface Message {
   role: Role;
   text: string;
   at: string;
+  sources?: ReadonlyArray<Source>;
+  unverifiedCves?: ReadonlyArray<string>;
+  /** An error shown in the transcript; never sent back as context. */
+  failed?: boolean;
+}
+
+interface Source {
+  reference: string;
+  kind: string;
+  id: string;
+  title: string;
+  severity?: string;
 }
 
 interface ChatEnvelope {
-  data?: { reply: string; model: string };
+  data?: {
+    reply: string;
+    model: string;
+    sources?: Source[];
+    unverified_cves?: string[];
+  };
   error?: { code?: string; message?: string; request_id?: string };
 }
 
@@ -55,37 +67,78 @@ const PENDING_APPROVAL_REGEX = /\[pending-approval token=([0-9a-fA-F-]{36})\]/;
 const DEFAULT_BANNER: BannerState = {
   kind: "default",
   message:
-    "AI Copilot — when configured, replies come from Anthropic Claude. Currently stubbed in dev.",
+    "Answers draw on the findings and assets you can read. Counts and priority order are computed by SentinelX; explanations and fixes are written by the AI model, so check them before acting.",
 };
 
-function collapseTranscript(
-  history: ReadonlyArray<Message>,
-  latestUserText: string,
-): string {
-  const tail = history.slice(-MAX_CONTEXT_TURNS);
-  if (tail.length === 0) {
-    return latestUserText;
-  }
-  const lines: string[] = [];
-  for (const msg of tail) {
-    const label = msg.role === "user" ? "User" : "Assistant";
-    lines.push(`${label}: ${msg.text}`);
-  }
-  lines.push(`User: ${latestUserText}`);
-  let composed = lines.join("\n");
-  // Drop oldest turns until we fit the per-prompt budget. Always keep the
-  // last entry (the user's current message).
-  let dropFrom = 0;
-  while (composed.length > PROMPT_BUDGET_CHARS && dropFrom < lines.length - 1) {
-    dropFrom += 1;
-    composed = lines.slice(dropFrom).join("\n");
-  }
-  if (composed.length > PROMPT_BUDGET_CHARS) {
-    // Final guard: hard-truncate to the budget. The 4000-char wire cap is
-    // still safe because PROMPT_BUDGET_CHARS sits below it.
-    composed = composed.slice(composed.length - PROMPT_BUDGET_CHARS);
-  }
-  return composed;
+/**
+ * References such as [F1] are numbered per reply, so an earlier reply is sent
+ * back with the record titles in their place.
+ */
+function toHistory(messages: ReadonlyArray<Message>) {
+  return messages
+    .filter((m) => m.failed !== true)
+    .slice(-MAX_HISTORY_TURNS)
+    .map((m) => ({
+      role: m.role,
+      content: (m.sources ?? []).reduce(
+        (text, s) => text.replaceAll(`[${s.reference}]`, `("${s.title}")`),
+        m.text,
+      ),
+    }));
+}
+
+const SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
+
+function severityVariant(severity: string | undefined) {
+  return SEVERITIES.find((s) => s === severity) ?? "outline";
+}
+
+/**
+ * Model output is untrusted: no images or links, so a reply steered by
+ * scanner text cannot load a URL or lead the reader to one.
+ */
+function Reply({ text }: { text: string }) {
+  return (
+    <div className="space-y-2 break-words [&_code]:rounded [&_code]:bg-background/60 [&_code]:px-1 [&_code]:font-mono [&_code]:text-xs [&_ol]:list-decimal [&_ol]:space-y-1 [&_ol]:pl-5 [&_pre]:overflow-x-auto [&_pre]:rounded-sx [&_pre]:bg-background/60 [&_pre]:p-2 [&_ul]:list-disc [&_ul]:space-y-1 [&_ul]:pl-5">
+      <ReactMarkdown disallowedElements={["img", "a"]} unwrapDisallowed>
+        {text}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
+function Sources({ sources }: { sources: ReadonlyArray<Source> }) {
+  return (
+    <ul className="mt-1 flex flex-wrap gap-1.5" aria-label="Records cited">
+      {sources.map((s) => {
+        const content = (
+          <>
+            <span className="font-mono">{s.reference}</span>
+            {s.title}
+            {s.severity !== undefined ? (
+              <Badge variant={severityVariant(s.severity)}>{s.severity}</Badge>
+            ) : null}
+          </>
+        );
+        const chip =
+          "inline-flex items-center gap-1.5 rounded-sx border border-border px-2 py-1 text-xs";
+        return (
+          <li key={s.reference}>
+            {s.kind === "finding" ? (
+              <Link
+                href={`/dashboard/findings/${encodeURIComponent(s.id)}`}
+                className={cn(chip, "hover:bg-muted")}
+              >
+                {content}
+              </Link>
+            ) : (
+              <span className={chip}>{content}</span>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 export function CopilotClient() {
@@ -104,14 +157,17 @@ export function CopilotClient() {
     }
   }, [messages, sending]);
 
-  const append = React.useCallback((role: Role, text: string) => {
-    idRef.current += 1;
-    const id = idRef.current;
-    setMessages((current) => [
-      ...current,
-      { id, role, text, at: new Date().toISOString() },
-    ]);
-  }, []);
+  const append = React.useCallback(
+    (role: Role, text: string, extra: Partial<Message> = {}) => {
+      idRef.current += 1;
+      const id = idRef.current;
+      setMessages((current) => [
+        ...current,
+        { ...extra, id, role, text, at: new Date().toISOString() },
+      ]);
+    },
+    [],
+  );
 
   const submit = React.useCallback(
     async (text: string) => {
@@ -124,10 +180,8 @@ export function CopilotClient() {
       setDraft("");
       setSending(true);
 
-      // 2. Build the prompt payload from the transcript snapshot we just
-      //    pushed into. `messages` from closure is the prior history;
-      //    appending the user line is handled inside the collapser.
-      const prompt = collapseTranscript(messages, trimmed);
+      // 2. `messages` from closure is the transcript before this question.
+      const history = toHistory(messages);
 
       try {
         const res = await fetch("/api/copilot/chat", {
@@ -135,7 +189,7 @@ export function CopilotClient() {
           headers: { "Content-Type": "application/json" },
           cache: "no-store",
           // SAFETY: never log this body — it carries the operator prompt.
-          body: JSON.stringify({ prompt }),
+          body: JSON.stringify({ prompt: trimmed, history }),
         });
         let parsed: ChatEnvelope = {};
         try {
@@ -145,7 +199,10 @@ export function CopilotClient() {
         }
 
         if (res.ok && parsed.data !== undefined) {
-          append("assistant", parsed.data.reply);
+          append("assistant", parsed.data.reply, {
+            sources: parsed.data.sources ?? [],
+            unverifiedCves: parsed.data.unverified_cves ?? [],
+          });
           setModelLabel(parsed.data.model);
           // P1-012 — if the reply carries a pending-approval marker, swap
           // the banner copy to point reviewers at the approvals queue.
@@ -174,7 +231,9 @@ export function CopilotClient() {
             kind: "disabled",
             message: `AI Copilot is unavailable: ${message}`,
           });
-          append("assistant", `Copilot unavailable — ${message}`);
+          append("assistant", `Copilot unavailable — ${message}`, {
+            failed: true,
+          });
           return;
         }
 
@@ -182,11 +241,11 @@ export function CopilotClient() {
           kind: "error",
           message: `Copilot request failed (${code}): ${message}`,
         });
-        append("assistant", `Error: ${message}`);
+        append("assistant", `Error: ${message}`, { failed: true });
       } catch {
         const message = "Network error contacting the Copilot proxy.";
         setBanner({ kind: "error", message });
-        append("assistant", `Error: ${message}`);
+        append("assistant", `Error: ${message}`, { failed: true });
       } finally {
         setSending(false);
       }
@@ -244,9 +303,9 @@ export function CopilotClient() {
             </Badge>
           </CardTitle>
           <CardDescription>
-            Single-turn chat backed by sx-api. Prompts are bounded at 4000
-            characters; the last few turns are collapsed into a short context
-            block before each request.
+            Ask about your findings, assets and priorities. Questions can be up
+            to 4000 characters, and follow-ups keep the recent conversation in
+            mind.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -270,14 +329,24 @@ export function CopilotClient() {
           </div>
           <div
             ref={scrollerRef}
-            className="mb-3 max-h-80 min-h-32 space-y-2 overflow-y-auto rounded-sx border border-border bg-background/40 p-3"
+            className="mb-3 max-h-[32rem] min-h-32 space-y-2 overflow-y-auto rounded-sx border border-border bg-background/40 p-3"
           >
             {messages.length === 0 && !sending ? (
-              <p className="text-xs text-muted-foreground">
-                Start a conversation below. Replies come from the configured
-                LLM provider when AI Copilot is enabled in the workspace
-                config.
-              </p>
+              <div className="space-y-2 text-xs text-muted-foreground">
+                <p>Type a question below, or start with one of these:</p>
+                <div className="flex flex-wrap gap-2">
+                  {EXAMPLES.map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => void submit(q)}
+                      className="rounded-sx border border-border px-2 py-1 text-left hover:bg-muted hover:text-foreground"
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </div>
             ) : (
               <>
                 {messages.map((message) => (
@@ -294,7 +363,25 @@ export function CopilotClient() {
                       {message.role === "user" ? "you" : "copilot"} ·{" "}
                       {message.at.slice(11, 19)}
                     </span>
-                    <span className="whitespace-pre-wrap">{message.text}</span>
+                    {message.role === "user" ? (
+                      <span className="whitespace-pre-wrap">
+                        {message.text}
+                      </span>
+                    ) : (
+                      <Reply text={message.text} />
+                    )}
+                    {message.sources !== undefined &&
+                    message.sources.length > 0 ? (
+                      <Sources sources={message.sources} />
+                    ) : null}
+                    {message.unverifiedCves !== undefined &&
+                    message.unverifiedCves.length > 0 ? (
+                      <p className="mt-1 text-xs text-medium">
+                        Not in your workspace data, added by the model:{" "}
+                        {message.unverifiedCves.join(", ")}. Check before
+                        relying on it.
+                      </p>
+                    ) : null}
                   </div>
                 ))}
                 {sending ? (
@@ -306,7 +393,7 @@ export function CopilotClient() {
                       copilot · thinking
                     </span>
                     <span className="text-muted-foreground">
-                      Contacting Copilot…
+                      Reading your findings and writing an answer…
                     </span>
                   </div>
                 ) : null}
@@ -320,7 +407,7 @@ export function CopilotClient() {
               onKeyDown={onKeyDown}
               rows={3}
               disabled={sending}
-              placeholder="Ask the Copilot anything. Enter to send, Shift+Enter for newline."
+              placeholder="Ask about your findings or assets. Enter to send, Shift+Enter for newline."
               className="w-full rounded-sx border border-border bg-transparent p-2 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-60"
             />
             <div className="flex items-center justify-between gap-2">

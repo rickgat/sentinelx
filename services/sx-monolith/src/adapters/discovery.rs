@@ -56,7 +56,7 @@
 //! | `Arn(_)`                | *dropped (warn)*             |
 //! | `RepoUrl(_)`            | *dropped (warn)*             |
 
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -64,7 +64,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sx_api::port::{DiscoveryPortError, RunDiscoveryPort};
+use sx_api::port::{AssetWritePort, DiscoveryPortError, EngagementPortError, RunDiscoveryPort};
+use sx_api::view::asset_view::CreateAssetRequest;
+use sx_config::schema::engagement::EngagementConfig;
+use sx_core::value_object::ids::UserId as CoreUserId;
 use sx_core::value_object::ids::{EngagementId as CoreEngagementId, TenantId as CoreTenantId};
 use sx_discovery::contracts::{
     Engagement as DiscEngagement, EngagementId as DiscEngagementId, Fqdn, InMemoryScopeValidator,
@@ -72,6 +75,8 @@ use sx_discovery::contracts::{
     TenantId as DiscTenantId,
 };
 use sx_discovery::controller::run_discovery::RunDiscoveryUseCase;
+use sx_discovery::model::observation::{DnsRecordKind, Observation};
+use sx_discovery::model::ScanResult;
 use sx_discovery::scanner::{
     DnsResolverScanner, DnsScannerConfig, HttpFingerprintConfig, HttpFingerprintScanner,
     ScaScanner, ScaScannerConfig, TcpPortProbeConfig, TcpPortProbeScanner,
@@ -80,13 +85,16 @@ use sx_discovery::service::rate_limiter::{RateLimiter, RateLimiterConfig};
 use sx_discovery::service::registry::ScannerRegistry;
 use sx_discovery::service::safety_gate::SafetyGate;
 use sx_discovery::service::scanner::Scanner;
-use sx_engagement::model::engagement::EngagementStatus;
+use sx_engagement::controller::ValidateScanRequestUseCase;
+use sx_engagement::model::engagement::{Engagement, EngagementStatus};
 use sx_engagement::model::intensity::ScanIntensity as SxScanIntensity;
+use sx_engagement::model::scope_request::ScanRequest as SxScanRequest;
 use sx_engagement::model::scope_target::ScopeTarget as SxScopeTarget;
 use sx_engagement::port::EngagementRepository;
+use sx_engagement::service::clock::SystemClock;
+use sx_engagement::service::denylist::DenylistChecker;
 use sx_engagement::service::kill_switch::KillSwitch;
-use time::OffsetDateTime;
-use tokio::sync::Mutex;
+use sx_engagement::service::scope_validator::{ScopeValidator, OUT_OF_SCOPE_REASON};
 use uuid::Uuid;
 
 /// Per-scanner wall-clock deadline.
@@ -111,23 +119,45 @@ const GRYPE_SEARCH_PATHS: &[&str] = &["/usr/local/bin/grype", "/opt/homebrew/bin
 pub(crate) fn build(
     engagement_repo: Arc<dyn EngagementRepository>,
     kill_switch: Arc<dyn KillSwitch>,
+    engagement_cfg: &EngagementConfig,
+    asset_write: Arc<dyn AssetWritePort>,
 ) -> anyhow::Result<Arc<dyn RunDiscoveryPort>> {
-    let use_case = build_use_case(kill_switch)?;
+    let use_case = build_use_case(Arc::clone(&kill_switch))?;
+    let gate = build_gate(Arc::clone(&engagement_repo), kill_switch, engagement_cfg);
     Ok(Arc::new(DiscoveryAdapter {
         engagement_repo,
+        gate,
         use_case: Arc::new(use_case),
-        runs: Mutex::new(HashMap::new()),
+        asset_write,
     }))
+}
+
+/// Build the engagement authorization gate (kill switch, status, approvals,
+/// `RoE` window, denylist, intensity ceiling, scope) — the same use case the
+/// pentest phases delegate to.
+fn build_gate(
+    engagement_repo: Arc<dyn EngagementRepository>,
+    kill_switch: Arc<dyn KillSwitch>,
+    engagement_cfg: &EngagementConfig,
+) -> Arc<ValidateScanRequestUseCase> {
+    Arc::new(ValidateScanRequestUseCase::new(
+        engagement_repo,
+        Arc::new(ScopeValidator::new(
+            DenylistChecker::from_config(engagement_cfg),
+            Arc::new(SystemClock),
+        )),
+        kill_switch,
+    ))
 }
 
 /// Construct the discovery [`RunDiscoveryUseCase`] with the full safety
 /// pipeline + production scanner registry.
 fn build_use_case(kill_switch: Arc<dyn KillSwitch>) -> anyhow::Result<RunDiscoveryUseCase> {
     // 1. Safety gate.
-    //    The validator is the Phase-0 in-memory allow-everything stub; the
-    //    long-term plan is to swap in the real `sx_engagement::ScopeValidator`
-    //    here. The kill switch, however, is already the production handle the
-    //    rest of the monolith trips and observes.
+    //    Authorization proper happens before this use case runs, in the
+    //    engagement gate held by `DiscoveryAdapter` (see `build_gate`). This
+    //    inner gate re-checks scope membership and observes the production
+    //    kill switch while the run is in flight.
     let validator = Arc::new(InMemoryScopeValidator);
     let bridged_kill = Arc::new(KillSwitchBridge::new(kill_switch));
     let gate = SafetyGate::new(validator, bridged_kill);
@@ -258,30 +288,94 @@ fn find_grype() -> Option<PathBuf> {
 /// `RunDiscoveryPort` implementation.
 struct DiscoveryAdapter {
     engagement_repo: Arc<dyn EngagementRepository>,
+    gate: Arc<ValidateScanRequestUseCase>,
     use_case: Arc<RunDiscoveryUseCase>,
-    runs: Mutex<HashMap<String, RunSummary>>,
+    asset_write: Arc<dyn AssetWritePort>,
 }
 
-/// Bookkeeping record stored after a successful discovery run.
-#[derive(Debug, Clone)]
-#[allow(dead_code)] // observability fields read by future API surface
-struct RunSummary {
-    /// UUID v7 returned to the caller.
-    run_id: String,
-    /// Tenant the run executed under.
-    tenant_id: String,
-    /// Engagement the run executed under.
-    engagement_id: String,
-    /// Wall-clock start of `use_case.execute(..)`.
-    started_at: OffsetDateTime,
-    /// Wall-clock end of `use_case.execute(..)`, `None` if execution failed.
-    ended_at: Option<OffsetDateTime>,
-    /// Total observations summed across all scanner results.
-    observation_count: usize,
-    /// Number of per-target / per-scanner errors logged by the use case.
-    error_count: usize,
-    /// `true` if the run was cut short by the kill switch.
-    killed: bool,
+impl DiscoveryAdapter {
+    /// Record what the scans observed in the asset inventory: every target
+    /// that answered, plus the names and addresses it led to that the
+    /// engagement's scope also covers. Returns how many were new.
+    async fn register_assets(&self, engagement: &Engagement, results: &[ScanResult]) -> usize {
+        let mut found: BTreeSet<(&'static str, String)> = BTreeSet::new();
+        for result in results.iter().filter(|r| !r.observations.is_empty()) {
+            found.extend(target_asset(&result.target));
+            for observation in &result.observations {
+                for name in related_names(observation) {
+                    if let Some(asset) = self.in_scope_asset(engagement, &name).await {
+                        found.insert(asset);
+                    }
+                }
+            }
+        }
+        let tenant = engagement.tenant_id.to_string();
+        let mut added = 0;
+        for (kind, identifier) in found {
+            let req = CreateAssetRequest {
+                engagement_id: engagement.id.to_string(),
+                kind: kind.to_owned(),
+                identifier,
+                source: "scan".to_owned(),
+            };
+            match self.asset_write.create(&tenant, req).await {
+                Ok(_) => added += 1,
+                Err(EngagementPortError::Conflict(_)) => {}
+                Err(e) => tracing::warn!(error = %e, "discovered asset not registered"),
+            }
+        }
+        added
+    }
+
+    /// `name` as an asset, when the engagement authorises touching it.
+    async fn in_scope_asset(
+        &self,
+        engagement: &Engagement,
+        name: &str,
+    ) -> Option<(&'static str, String)> {
+        let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        let (kind, target) = match name.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => ("host", SxScopeTarget::IpV4(ip)),
+            Ok(IpAddr::V6(ip)) => ("host", SxScopeTarget::IpV6(ip)),
+            Err(_) => ("domain", SxScopeTarget::domain(name.clone()).ok()?),
+        };
+        let req = SxScanRequest::new(
+            engagement.tenant_id,
+            engagement.id,
+            target,
+            engagement.max_intensity,
+            CoreUserId::new(),
+        );
+        let decision = self.gate.execute(req).await.ok()?;
+        decision.allowed.then_some((kind, name))
+    }
+}
+
+/// The inventory entry for a scanned target. A CIDR is a range, not an asset.
+fn target_asset(target: &DiscScopeTarget) -> Option<(&'static str, String)> {
+    match target {
+        DiscScopeTarget::Domain(d) => Some(("domain", d.to_string())),
+        DiscScopeTarget::Ip(ip) => Some(("host", ip.to_string())),
+        DiscScopeTarget::Url(u) => Some(("url", u.to_string())),
+        DiscScopeTarget::Cidr(_) => None,
+    }
+}
+
+/// Host names and addresses an observation points at.
+fn related_names(observation: &Observation) -> Vec<String> {
+    match observation {
+        Observation::DnsRecord {
+            record: DnsRecordKind::A | DnsRecordKind::Aaaa | DnsRecordKind::Cname,
+            value,
+        } => vec![value.clone()],
+        Observation::Certificate(cert) => cert
+            .san
+            .iter()
+            .filter(|name| !name.contains('*'))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 #[async_trait]
@@ -312,6 +406,39 @@ impl RunDiscoveryPort for DiscoveryAdapter {
             ));
         }
 
+        // 3b. Full engagement gate, per target. The scope comes from the
+        //     engagement itself, so what this adds over the status check is
+        //     the kill switch, approvals, RoE window and global denylist. Any
+        //     refusal denies the whole run: fail closed, no partial sweep.
+        for target in loaded.scope.iter().flat_map(gate_forms) {
+            let req = SxScanRequest::new(
+                tenant,
+                engagement,
+                target,
+                loaded.max_intensity,
+                CoreUserId::new(),
+            );
+            let denied = match self.gate.execute(req).await {
+                Ok(d) if d.allowed => None,
+                // Scope membership is the gate's last check and is a given
+                // here: every target is derived from the scope itself.
+                // Derived or pattern entries (bare IP of a URL, ARN regex)
+                // need not match themselves literally.
+                Ok(d) if d.reason == OUT_OF_SCOPE_REASON => None,
+                Ok(d) => Some(d.reason),
+                Err(e) => Some(format!("engagement authorization failed: {e}")),
+            };
+            if let Some(reason) = denied {
+                tracing::warn!(
+                    tenant_id = %tenant_id,
+                    engagement_id = %engagement_id,
+                    reason = %reason,
+                    "discovery run denied by engagement gate",
+                );
+                return Err(DiscoveryPortError::Forbidden(reason));
+            }
+        }
+
         // 4. Translate scope targets.
         let targets = translate_scope(&loaded.scope);
 
@@ -334,13 +461,11 @@ impl RunDiscoveryPort for DiscoveryAdapter {
         };
 
         // 7. Execute.
-        let started_at = OffsetDateTime::now_utc();
         let output = self
             .use_case
             .execute(&disc_engagement, &scan_req, None)
             .await
             .map_err(|e| DiscoveryPortError::Internal(format!("discovery: {e}")))?;
-        let ended_at = OffsetDateTime::now_utc();
 
         // 8. Bookkeeping.
         let observations: usize = output
@@ -352,29 +477,13 @@ impl RunDiscoveryPort for DiscoveryAdapter {
         let killed = output.killed;
         let run_id = Uuid::now_v7().to_string();
 
-        {
-            let mut runs = self.runs.lock().await;
-            runs.insert(
-                run_id.clone(),
-                RunSummary {
-                    run_id: run_id.clone(),
-                    tenant_id: tenant_id.to_owned(),
-                    engagement_id: engagement_id.to_owned(),
-                    started_at,
-                    ended_at: Some(ended_at),
-                    observation_count: observations,
-                    error_count: errors,
-                    killed,
-                },
-            );
-        }
-
-        // 9. Structured completion log.
+        let assets_added = self.register_assets(&loaded, &output.results).await;
         tracing::info!(
             run_id = %run_id,
             tenant_id = %tenant_id,
             engagement_id = %engagement_id,
             observations = observations,
+            assets_added,
             errors = errors,
             killed = killed,
             "discovery.run.complete"
@@ -382,6 +491,21 @@ impl RunDiscoveryPort for DiscoveryAdapter {
 
         Ok(run_id)
     }
+}
+
+/// The forms in which a scope entry is presented to the engagement gate: the
+/// entry itself, plus the bare IP for an IP-literal URL (the denylist applies
+/// CIDR entries only to IP targets).
+fn gate_forms(target: &SxScopeTarget) -> Vec<SxScopeTarget> {
+    let mut forms = vec![target.clone()];
+    if let SxScopeTarget::Url(u) = target {
+        match u.host() {
+            Some(url::Host::Ipv4(ip)) => forms.push(SxScopeTarget::IpV4(ip)),
+            Some(url::Host::Ipv6(ip)) => forms.push(SxScopeTarget::IpV6(ip)),
+            _ => {}
+        }
+    }
+    forms
 }
 
 // ----- Intensity & scope-target translation ------------------------------
@@ -476,7 +600,19 @@ impl sx_discovery::contracts::KillSwitch for KillSwitchBridge {
                         sx_core::value_object::ids::TenantId::from_uuid(*tid.as_uuid()),
                     )
                 }
-                sx_discovery::contracts::KillSwitchScope::Engagement(_) => continue,
+                sx_discovery::contracts::KillSwitchScope::Engagement(eid) => {
+                    // The platform switch keys engagements by tenant too.
+                    let Some(tenant) = scopes.iter().find_map(|s| match s {
+                        sx_discovery::contracts::KillSwitchScope::Tenant(t) => Some(t),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    sx_engagement::service::kill_switch::KillSwitchScope::Engagement(
+                        CoreTenantId::from_uuid(*tenant.as_uuid()),
+                        CoreEngagementId::from_uuid(*eid.as_uuid()),
+                    )
+                }
             };
             match self.inner.is_tripped(mapped).await {
                 Ok(true) => return true,
@@ -554,7 +690,7 @@ mod tests {
     use sx_engagement::error::EngagementError;
     use sx_engagement::model::engagement::Engagement as SxEngagement;
     use sx_engagement::model::window::TimeWindow;
-    use time::Duration as TimeDuration;
+    use time::{Duration as TimeDuration, OffsetDateTime};
     use tokio::sync::broadcast;
 
     /// Build a `RunDiscoveryUseCase` with an empty registry — used by the
@@ -657,6 +793,12 @@ mod tests {
         ) -> Result<(), EngagementError> {
             Ok(())
         }
+        async fn reset(
+            &self,
+            _scope: sx_engagement::service::kill_switch::KillSwitchScope,
+        ) -> Result<(), EngagementError> {
+            Ok(())
+        }
         async fn is_tripped(
             &self,
             _scope: sx_engagement::service::kill_switch::KillSwitchScope,
@@ -703,10 +845,29 @@ mod tests {
         repo: Arc<dyn EngagementRepository>,
         uc: RunDiscoveryUseCase,
     ) -> DiscoveryAdapter {
+        adapter_with_gate(repo, uc, Arc::new(StubKill::new()), Vec::new())
+    }
+
+    fn adapter_with_gate(
+        repo: Arc<dyn EngagementRepository>,
+        uc: RunDiscoveryUseCase,
+        kill: Arc<dyn KillSwitch>,
+        denylist: Vec<sx_config::schema::engagement::DenylistEntry>,
+    ) -> DiscoveryAdapter {
+        let cfg = EngagementConfig {
+            max_concurrent: 1,
+            default_intensity: sx_config::schema::engagement::Intensity::Light,
+            kill_switch_channel: "ks".into(),
+            killswitch_watchdog_interval: Duration::from_secs(5),
+            global_denylist: denylist,
+            domain_verification: sx_config::schema::engagement::DomainVerificationConfig::default(),
+        };
         DiscoveryAdapter {
+            gate: build_gate(Arc::clone(&repo), kill, &cfg),
             engagement_repo: repo,
             use_case: Arc::new(uc),
-            runs: Mutex::new(HashMap::new()),
+            asset_write: crate::adapters::asset_write::AssetWriteBundle::build(Arc::default())
+                .write,
         }
     }
 
@@ -821,13 +982,84 @@ mod tests {
             .expect("active engagement + empty registry should succeed");
         // run_id is a valid UUID v7 string.
         assert!(Uuid::parse_str(&run_id).is_ok());
+    }
 
-        // Summary recorded with zero observations / errors.
-        let runs = adapter.runs.lock().await;
-        let summary = runs.get(&run_id).expect("summary stored");
-        assert_eq!(summary.observation_count, 0);
-        assert_eq!(summary.error_count, 0);
-        assert!(!summary.killed);
+    async fn denied_reason(
+        adapter: &DiscoveryAdapter,
+        e: (CoreTenantId, CoreEngagementId),
+    ) -> String {
+        match adapter.run(&e.0.to_string(), &e.1.to_string()).await {
+            Err(DiscoveryPortError::Forbidden(m)) => m,
+            other => unreachable!("expected Forbidden, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_is_denied_after_the_roe_window_closes() {
+        let repo = Arc::new(FakeRepo::default());
+        let tenant = CoreTenantId::new();
+        let mut eng = make_engagement(
+            tenant,
+            EngagementStatus::Active,
+            vec![SxScopeTarget::Domain("example.com".to_owned())],
+        );
+        let now = OffsetDateTime::now_utc();
+        eng.window =
+            TimeWindow::new(now - TimeDuration::hours(2), now - TimeDuration::hours(1)).unwrap();
+        let ids = (tenant, eng.id);
+        repo.insert(eng);
+        let adapter = adapter_with_use_case(repo, build_empty_use_case());
+        assert!(denied_reason(&adapter, ids).await.contains("window"));
+    }
+
+    #[tokio::test]
+    async fn run_is_denied_for_denylisted_scope_including_ip_urls() {
+        use sx_config::schema::engagement::{DenylistEntry, DenylistKind};
+        for scope in [
+            SxScopeTarget::Domain("agency.gov".to_owned()),
+            SxScopeTarget::Url(url::Url::parse("https://203.0.113.7/").unwrap()),
+        ] {
+            let repo = Arc::new(FakeRepo::default());
+            let tenant = CoreTenantId::new();
+            let eng = make_engagement(tenant, EngagementStatus::Active, vec![scope]);
+            let ids = (tenant, eng.id);
+            repo.insert(eng);
+            let deny = |kind, value: &str| DenylistEntry {
+                kind,
+                value: value.into(),
+                reason: "test".into(),
+            };
+            let adapter = adapter_with_gate(
+                repo,
+                build_empty_use_case(),
+                Arc::new(StubKill::new()),
+                vec![
+                    deny(DenylistKind::Regex, r"^.*\.gov$"),
+                    deny(DenylistKind::Cidr, "203.0.113.0/24"),
+                ],
+            );
+            assert!(denied_reason(&adapter, ids).await.contains("denylisted"));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_is_allowed_for_ip_url_scope_not_on_denylist() {
+        let repo = Arc::new(FakeRepo::default());
+        let tenant = CoreTenantId::new();
+        let eng = make_engagement(
+            tenant,
+            EngagementStatus::Active,
+            vec![SxScopeTarget::Url(
+                url::Url::parse("https://203.0.113.7/").unwrap(),
+            )],
+        );
+        let ids = (tenant, eng.id);
+        repo.insert(eng);
+        let adapter = adapter_with_use_case(repo, build_empty_use_case());
+        adapter
+            .run(&ids.0.to_string(), &ids.1.to_string())
+            .await
+            .expect("in-window, non-denylisted run");
     }
 
     #[tokio::test]
@@ -841,5 +1073,82 @@ mod tests {
         )
         .await;
         assert!(!tripped);
+    }
+
+    #[tokio::test]
+    async fn engagement_kill_switch_reaches_running_scans() {
+        use sx_discovery::contracts::{KillSwitch as _, KillSwitchScope as Scope};
+        use sx_engagement::service::kill_switch as platform;
+
+        let kill = Arc::new(platform::InMemoryKillSwitch::new());
+        let bridge = KillSwitchBridge::new(Arc::clone(&kill) as Arc<dyn KillSwitch>);
+        let (tenant, engagement) = (CoreTenantId::new(), CoreEngagementId::new());
+        let scopes = [
+            Scope::Tenant(DiscTenantId::from_uuid(tenant.into_uuid())),
+            Scope::Engagement(DiscEngagementId::from_uuid(engagement.into_uuid())),
+        ];
+        assert!(!bridge.is_tripped(&scopes).await);
+        kill.trip(
+            platform::KillSwitchScope::Engagement(tenant, engagement),
+            platform::KillReason::Manual,
+        )
+        .await
+        .unwrap();
+        assert!(bridge.is_tripped(&scopes).await);
+    }
+
+    #[tokio::test]
+    async fn observed_targets_and_in_scope_names_become_assets() {
+        let repo = Arc::new(FakeRepo::default());
+        let tenant = CoreTenantId::new();
+        let eng = make_engagement(
+            tenant,
+            EngagementStatus::Active,
+            vec![
+                SxScopeTarget::Domain("example.com".to_owned()),
+                SxScopeTarget::Domain("api.example.com".to_owned()),
+            ],
+        );
+        repo.insert(eng.clone());
+        let store = Arc::new(crate::adapters::repository::InMemoryAssets::default());
+        let mut adapter = adapter_with_use_case(repo, build_empty_use_case());
+        adapter.asset_write =
+            crate::adapters::asset_write::AssetWriteBundle::build(Arc::clone(&store)).write;
+
+        let now = OffsetDateTime::now_utc();
+        let scan = |host: &str, observations: Vec<Observation>| ScanResult {
+            scanner_id: sx_discovery::service::scanner::ScannerId::new("unit"),
+            target: DiscScopeTarget::Domain(Fqdn::new(host).unwrap()),
+            observations,
+            started_at: now,
+            ended_at: now,
+        };
+        let dns = |record, value: &str| Observation::DnsRecord {
+            record,
+            value: value.to_owned(),
+        };
+        let results = [
+            scan(
+                "example.com",
+                vec![
+                    dns(DnsRecordKind::Cname, "api.example.com."),
+                    dns(DnsRecordKind::A, "203.0.113.9"),
+                    dns(DnsRecordKind::Cname, "cdn.other.net"),
+                ],
+            ),
+            scan("silent.example.com", Vec::new()),
+        ];
+        assert_eq!(adapter.register_assets(&eng, &results).await, 2);
+        assert_eq!(adapter.register_assets(&eng, &results).await, 0);
+        let mut names: Vec<_> =
+            sx_api::port::AssetRepositoryPort::list(store.as_ref(), &tenant.to_string(), 0, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|a| (a.kind, a.identifier))
+                .collect();
+        names.sort();
+        let domain = |n: &str| ("domain".to_owned(), n.to_owned());
+        assert_eq!(names, [domain("api.example.com"), domain("example.com")]);
     }
 }

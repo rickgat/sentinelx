@@ -117,18 +117,19 @@ These are not aspirations. They are enforced by the build.
 |---|---|---|
 | Identity and access | Argon2id passwords, JWT access tokens with rotating refresh tokens, OIDC token exchange and RP-initiated, front- and back-channel logout, SAML 2.0 SSO and single logout, SCIM 2.0 provisioning, TOTP MFA with single-use recovery codes, WebAuthn/FIDO2 with AAGUID policy and metadata-service refresh, OAuth client credentials, `resource:action` RBAC with wildcards | `sx-iam`, `sx-scim`, `sx-xmlsec` |
 | Adaptive authentication | Risk-based authentication scoring IP geolocation, ASN, device, time of day and velocity to allow, step up, or block; device-trust posture evaluation; optional gradient-boosted-tree scorer behind the `ml-rba` feature | `sx-rba`, `sx-device-trust`, `sx-ml` |
-| Engagements | Draft, Active, Paused, Completed and Aborted lifecycle; scope and denylist validation; Rules of Engagement time windows; intensity ceilings; global and per-tenant kill switch; two-person approval for destructive actions | `sx-engagement` |
-| Discovery and scanning | Passive and active asset discovery, TLS and HTTP security-header scanning, web and API DAST, software composition analysis, secret and infrastructure-as-code scanning, Prowler import, continuous SCA/SBOM monitoring | `sx-discovery`, `sx-collab` |
-| Combined penetration testing | One engagement chaining reconnaissance, network/TLS/web/API scanning, SCA/secret/IaC, credentialed ingest, attack simulation and attack-graph chaining; every phase gated by the engagement authorization check; findings carry CVSS v3.1, CWE and MITRE ATT&CK identifiers | `sx-pentest` |
+| Engagements | Draft, Active, Paused, Completed and Aborted lifecycle; scope and denylist validation; Rules of Engagement time windows; optional DNS proof of domain control before activation; intensity ceilings; global and per-tenant kill switch; two-person approval for destructive actions | `sx-engagement` |
+| Discovery and scanning | Passive and active asset discovery, TLS and HTTP security-header scanning, web and API DAST, software composition analysis (Grype), Prowler import, continuous SCA/SBOM monitoring | `sx-discovery`, `sx-collab` |
+| Combined penetration testing | One engagement chaining reconnaissance, network/TLS/web/API scanning, source-tree scanning (Trivy for dependencies, secrets and IaC; Semgrep for static analysis; needs `code_scan` enabled and a `code_scan` block on the run), attack simulation and attack-graph chaining; every phase gated by the engagement authorization check; findings carry CVSS v3.1, CWE and MITRE ATT&CK identifiers where the scanner provides them. The `vuln_scan` phase has no scanner of its own yet and adds no findings | `sx-pentest` |
 | Vulnerability ingest | Nessus (`.nessus`) and OpenVAS XML parsing with de-duplication and check-id mapping | `sx-vuln-ingest` |
 | Risk | Composite CVSS, EPSS and KEV scoring with SSVC decisions, per-tenant configuration, GraphSAGE-style risk propagation across the asset graph | `sx-risk`, `sx-ml`, `sx-graph` |
 | Breach and attack simulation | MITRE-tagged techniques, safe-by-default operating modes, attack chains, continuous validation, red-team chain composer | `sx-bas`, `sx-autonomy` |
+| AI test operator | Plans tests from a stated goal and expected results, runs them through the pentest engine after a user starts the plan, and gives a verdict with evidence per expectation. Verdicts are decided by code, not by the model; anything the engine cannot test is reported as not checked | `sx-monolith` (`adapters/operator`) |
 | AI security audit | AI asset inventory and CycloneDX-ML AI-BOM; 17-probe prompt-injection, jailbreak, system-prompt-leak, data-exfiltration and excessive-agency corpus mapped to OWASP LLM Top 10 and MITRE ATLAS; probing of the platform copilot and of engagement-authorized external LLM endpoints; pickle and safetensors model-file scanning; NIST AI RMF, ISO/IEC 42001 and EU AI Act controls; audit of every copilot decision | `sx-ai-audit` |
 | Attack graph and digital twin | Asset, finding, CVE and technique graph with attack-path queries (in-memory or Neo4j); deterministic tick-based attack-propagation twin | `sx-graph`, `sx-twin` |
 | Cloud posture | AWS (S3, EC2, IAM via the AWS SDK), Google Cloud Asset Inventory and Azure Resource Graph connectors; configuration drift baselines; blast-radius analysis | `sx-cloud` |
 | Threat intelligence | STIX 2.1 / TAXII 2.1 feed client, sharded bloom-filter IOC store, anonymised cross-tenant threat network | `sx-intel-feeds`, `sx-intel-ioc`, `sx-autonomy` |
-| Detection and response | OCSF 1.x log ingestion, KQL/SPL-style hunt language compiled to ClickHouse, SOC rule engine and correlator, UEBA baselines with freeze mode, Falco runtime alerts and Kubernetes admission decisions, DLP content inspection, SOAR workflows, NIST SP 800-61 incident-response playbooks | `sx-log-ingest`, `sx-hunt`, `sx-soc`, `sx-ueba`, `sx-runtime`, `sx-dlp`, `sx-soar`, `sx-ir-playbooks` |
-| Remediation | Vendor advisory lookup, guarded AI remediation copilot with approval tokens, auto-remediation pull-request proposals, remediation outcome and regression tracking | `sx-remediation`, `sx-autonomy` |
+| Detection and response | OCSF 1.x log ingestion, KQL/SPL-style hunt language evaluated over the ingested events (up to 50,000 per tenant), SOC rule engine and correlator, UEBA baselines with freeze mode, Falco runtime alerts and Kubernetes admission decisions, DLP content inspection, SOAR workflows (guarded HTTP requests, signed webhooks, IR playbooks) that also start on new findings, NIST SP 800-61 incident-response playbooks | `sx-log-ingest`, `sx-hunt`, `sx-soc`, `sx-ueba`, `sx-runtime`, `sx-dlp`, `sx-soar`, `sx-ir-playbooks` |
+| Remediation | Vendor advisory lookup, AI interpretation of findings, guarded AI remediation copilot with approval tokens (Anthropic or a self-hosted Ollama model), auto-remediation pull-request proposals, remediation outcome and regression tracking | `sx-remediation`, `sx-autonomy` |
 | Reporting | Executive and technical PDF, SARIF, STIX and CSV exporters; per-tenant branding; scheduled distribution; report diffing | `sx-report` |
 | Audit | Per-tenant HMAC hash chain, S3 Object Lock anchoring, RFC 3161 time-stamp anchoring with fallback and circuit breaking, time-travel queries | `sx-audit` |
 | Compliance | Control catalogs, finding-to-control mapping, SOC 2 and ISO 27001 evidence collectors, WORM evidence bundles | `sx-compliance` |
@@ -310,7 +311,7 @@ with `__` as the nesting separator.
 
 Top-level sections: `server`, `database`, `redis`, `bootstrap`, `jwt`,
 `oidc`, `mtls`, `iam`, `rba`, `anti_abuse`, `engagement`, `discovery`,
-`collab`, `cloud`, `risk`, `graph`, `intel_feeds`, `secrets`,
+`collab`, `cloud`, `code_scan`, `risk`, `graph`, `intel_feeds`, `secrets`,
 `ai_copilot`, `github`, `integrations`, `telemetry`.
 
 Minimal environment override set for local work:
@@ -324,6 +325,21 @@ export SENTINELX__IAM__ATTEMPT_EMAIL_PEPPER="<at least 16 random bytes>"
 export SENTINELX__BOOTSTRAP__ENABLED="true"
 export SENTINELX__BOOTSTRAP__SEED_DEMO_DATA="true"
 ```
+
+To run the copilot on a local model instead of a hosted API:
+
+```sh
+ollama pull qwen3.5:9b
+export SENTINELX__AI_COPILOT__ENABLED="true"
+export SENTINELX__AI_COPILOT__PROVIDER="ollama"
+export SENTINELX__AI_COPILOT__MODEL="qwen3.5:9b"
+```
+
+The copilot chat answers from the findings and assets the caller may read
+(`finding:read`, `asset:read`). SentinelX does the counting and ranking; the
+model explains the result and cites each record. Replies list those records
+in `sources`, and any CVE id the model added on its own in
+`unverified_cves`. Fix steps are still model output: review them before use.
 
 Generate real secrets with `sx rotate-keys`, never by hand. JWT signing
 supports HS256, HS384 and HS512 with a shared secret, and RS256 with a
@@ -342,7 +358,7 @@ The authoritative contract is `GET /openapi.json`, rendered in the
 dashboard at `/dashboard/api-docs` and exercisable at
 `/dashboard/api-playground`. A static mirror lives in
 `api/openapi.yaml`. The router (`crates/sx-api/src/router.rs`) registers
-188 routes. Every authenticated route enforces its documented
+190 routes. Every authenticated route enforces its documented
 `resource:action` permission inside the handler; this was audited
 across all handlers under SEC-AUTHZ-001 and is guarded in CI by the
 `handler-auth-audit` job.
@@ -353,9 +369,10 @@ across all handlers under SEC-AUTHZ-001 and is guarded in CI by the
 | Authentication (public) | `/v1/auth/login`, `refresh`, `logout`, `signup`, `verify-email`, `forgot-password`, `reset-password`, `/v1/auth/oidc/*`, `/v1/auth/saml/*`, `/v1/auth/mfa/webauthn/*`, `/v1/oauth/token` |
 | Identity administration | `/v1/mfa/*`, `/v1/iam/webauthn/*`, `/v1/admin/users`, `/v1/admin/roles`, `/v1/admin/tenants`, `/v1/admin/saml/idp`, `/v1/admin/scim/*`, `/v1/admin/oidc/*`, `/scim/v2/Users`, `/scim/v2/Groups` |
 | Adaptive access | `/v1/rba/*`, `/v1/device-trust/*` |
-| Engagements and safety | `/v1/engagements/*` (create, activate, pause, resume, abort, complete, clone), `/v1/safety/kill-switch` |
-| Assets and findings | `/v1/assets/*` (including bulk import), `/v1/findings/*` (status, bulk update, remediation link, export) |
+| Engagements and safety | `/v1/engagements/*` (create, activate, pause, resume, abort, complete, clone, domain-verification), `/v1/safety/kill-switch` |
+| Assets and findings | `/v1/assets/*` (including bulk import), `/v1/findings/*` (status, bulk update, remediation link, AI analysis, export) |
 | Offensive operations | `/v1/discovery/*`, `/v1/scans/*`, `/v1/pentest/runs`, `/v1/vuln/import`, `/v1/bas/*`, `/v1/redteam/chain`, `/v1/collab/tokens` |
+| AI test operator | `/v1/operator/missions`, `/v1/operator/missions/{id}`, `/start`, `/stop` |
 | AI security | `/v1/ai-audit/run`, `run-external`, `assets`, `aibom`, `controls`; `/v1/copilot/chat`, `/v1/copilot/approvals` |
 | Exposure analysis | `/v1/risk/*`, `/v1/graph/attack-paths`, `/v1/twin/*`, `/v1/ml/predict/*`, `/v1/cloud/*` (inventory, drift, blast radius) |
 | Detection and response | `/v1/logs`, `/v1/hunt/query`, `/v1/soc/*`, `/v1/ueba/*`, `/v1/runtime/*`, `/v1/dlp/*`, `/v1/soar/*`, `/v1/ir/*`, `/v1/intel/*` |
@@ -380,6 +397,7 @@ The dashboard has 60 pages. The principal ones:
 | Exposure | `/dashboard/findings`, `/dashboard/scans`, `/dashboard/vuln-import`, `/dashboard/graph`, `/dashboard/blast-radius`, `/dashboard/cloud`, `/dashboard/twin` |
 | Offensive | `/dashboard/pentest`, `/dashboard/bas`, `/dashboard/bas/techniques`, `/dashboard/redteam`, `/dashboard/ai-audit` |
 | Detection and response | `/dashboard/soc`, `/dashboard/logs`, `/dashboard/ueba`, `/dashboard/rba`, `/dashboard/device-trust` |
+| AI test operator | `/dashboard/operator` |
 | Remediation | `/dashboard/remediation`, `/dashboard/copilot`, `/dashboard/copilot-approvals` |
 | Governance | `/dashboard/compliance`, `/dashboard/compliance/evidence`, `/dashboard/reports`, `/dashboard/branding` |
 | Identity and administration | `/dashboard/iam`, `/dashboard/mfa`, `/dashboard/scim`, `/dashboard/tenants`, `/dashboard/admin/secrets`, `/dashboard/settings`, `/dashboard/profile` |
@@ -459,6 +477,11 @@ incident. SentinelX treats that risk as a first-class requirement.
   Each pentest phase, scan and probe is validated in this order:
   kill switch, engagement Active, Rules of Engagement window, denylist,
   intensity ceiling, target scope. Any failure denies the action.
+- **Proof of control** (`engagement.domain_verification`): when required,
+  an engagement cannot be activated or resumed until each domain in scope
+  publishes a tenant-specific DNS TXT record. Public IP targets, which DNS
+  cannot prove, are refused unless the operator accepts them. It is off
+  unless configured; the production template turns it on.
 - **Intensity tiers** cap what an engagement may do, in ascending order:
   `theoretical` (no network I/O), `passive_validation` (DNS, WHOIS,
   certificate transparency), `safe_interactive` (low-rate, non-mutating
@@ -467,8 +490,10 @@ incident. SentinelX treats that risk as a first-class requirement.
   approval.
 - **Two-person approval** applies to high-impact actions: engagements at
   exploit intensity, attack simulation runs, and engagement abort.
-- **Kill switch** at global and tenant level halts active scanning,
-  simulation and LLM probing. Passive inventory continues so that the
+- **Kill switch** per tenant (`/v1/safety/kill-switch`) halts active
+  scanning, simulation and LLM probing, running ones included. It
+  survives restarts, records who tripped it and why, and is released only
+  when two different administrators ask for it. Passive inventory continues so that the
   record remains complete.
 - **External LLM targets** must be registered in configuration, with
   credentials referenced by environment variable name and never stored
@@ -584,11 +609,31 @@ GitHub Actions workflows:
 A security product that overstates its own state is a liability. These
 are the current, known gaps.
 
-- **Durable persistence is partial.** Many ports are durable on Postgres
-  or Redis, including token revocation, MFA and WebAuthn. Others still
-  run on in-memory adapters even when the database is enabled, and their
-  state is lost on restart. Audit `services/sx-monolith/src/adapters/`
-  before relying on a module in production.
+- **Durable persistence is partial.** With the database enabled, most
+  records survive a restart. UEBA baselines, SOC correlation state, the
+  in-memory attack graph, collaboration sessions and digital-twin runs do
+  not. Audit `services/sx-monolith/src/adapters/` before relying on a
+  module in production.
+- **The Drata connector is untested against a live Drata account.** It
+  sends records to a custom connection whose records URL you configure.
+- **AI operator coverage.** It tests websites (headers, cookies, HTTPS,
+  disclosure), TLS certificates (expiry, hostname cover, self-signed, trust),
+  six TCP ports on IP addresses, and source trees. A bare domain is scanned
+  over HTTPS, falling back to HTTP when the host serves no TLS. Error-based
+  SQL injection and reflected XSS against GET parameters are tested only when
+  the engagement's intensity ceiling is raised to active-exploit and the
+  mission names those checks — the scanner sends detection payloads (a single
+  quote, a marked tag), never destructive ones, and probes only query-string
+  parameters it discovers by a shallow same-origin crawl. When the mission is
+  given a Postman collection (`api_collection`), it also drives API-DAST
+  against each web target — replaying the collection and auditing for missing
+  auth, IDOR, insecure CORS, verbose errors and missing rate limiting (the
+  collection is stored apart from the mission and never echoed back; bearer
+  auth for the replay is only available through the `/v1/dast` endpoint).
+  Other login flaws (CSRF, SSRF, full auth-bypass) are still reported as not
+  checked, and network ranges must be listed as single addresses.
+- **No dashboard screen yet** for AI analysis of a finding, code scans
+  and domain verification; use the API.
 - **External audit anchoring is not scheduled.** S3 Object Lock and
   RFC 3161 anchoring are implemented and exposed through
   `/v1/audit/anchors`, but the periodic anchoring scheduler is not yet

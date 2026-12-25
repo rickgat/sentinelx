@@ -27,9 +27,11 @@
 # from the validator — both are correct rejections).
 #
 # Usage:
-#   API=http://localhost:8080 TOKEN="bearer-jwt" ./qc_scan_simulation_extra.sh
+#   API=http://localhost:8080 TOKEN="bearer-jwt" ENGAGEMENT_ID="uuid" ./qc_scan_simulation_extra.sh
 #
 # Pre-requisites: `curl`, `jq`. Bearer must carry `scans:run`.
+# ENGAGEMENT_ID must name an active, in-window engagement covering
+# 1.1.1.1.nip.io (the positive control).
 
 set -euo pipefail
 
@@ -38,6 +40,12 @@ TOKEN="${TOKEN:-}"
 
 if [[ -z "${TOKEN}" ]]; then
     echo "TOKEN env var is required (Bearer JWT with scans:run)"
+    exit 2
+fi
+
+ENGAGEMENT_ID="${ENGAGEMENT_ID:-}"
+if [[ -z "${ENGAGEMENT_ID}" ]]; then
+    echo "ENGAGEMENT_ID env var is required (active engagement covering the positive-control targets)"
     exit 2
 fi
 
@@ -56,7 +64,7 @@ declare -i FAIL=0
 expect_status_in() {
     local label="$1" expected="$2" target="$3"
     local body
-    body=$(printf '{"target":"%s"}' "$target")
+    body=$(printf '{"target":"%s","engagement_id":"%s"}' "$target" "$ENGAGEMENT_ID")
     local got
     got=$(curl -sS -o /tmp/qc_extra_last.json -w '%{http_code}' \
         -X POST -H "Authorization: Bearer ${TOKEN}" \

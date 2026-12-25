@@ -15,9 +15,10 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
-use sx_iam::domain::Permission;
+use sx_iam::domain::{Permission, TenantId};
+use sx_iam::service::builtin_role::builtin_role;
 
-use crate::controller::map_phase3;
+use crate::controller::{map_phase3, require_may_grant, require_tenant};
 use crate::error::ApiError;
 use crate::extractor::json::ValidatedJson;
 use crate::extractor::tenant::TenantScope;
@@ -75,6 +76,33 @@ pub async fn create_user(
     ValidatedJson(req): ValidatedJson<CreateUserRequestView>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_permission(&user, "admin:users")?;
+    // The target tenant comes from the body; only a platform operator may
+    // create accounts outside their own.
+    require_tenant(&user, &req.tenant_id)?;
+    let tenant = uuid::Uuid::parse_str(&req.tenant_id)
+        .map(TenantId::from_uuid)
+        .map_err(|_| ApiError::BadRequest("tenant_id must be a uuid".into()))?;
+    let (builtin, custom): (Vec<_>, Vec<_>) = req
+        .roles
+        .iter()
+        .map(|name| (name, builtin_role(name, tenant)))
+        .partition(|(_, role)| role.is_some());
+    let mut granted: Vec<String> = builtin
+        .iter()
+        .filter_map(|(_, role)| role.as_ref())
+        .flat_map(|role| role.permissions.iter().map(ToString::to_string))
+        .collect();
+    if !custom.is_empty() {
+        let catalogue = state.roles.list(&req.tenant_id).await.map_err(map_phase3)?;
+        granted.extend(
+            catalogue
+                .roles
+                .into_iter()
+                .filter(|r| custom.iter().any(|(name, _)| **name == r.name))
+                .flat_map(|r| r.permissions),
+        );
+    }
+    require_may_grant(&user, granted.iter().map(String::as_str))?;
     let resp = state.create_user.create(req).await.map_err(map_phase3)?;
     Ok((StatusCode::CREATED, Json(ApiResponse::ok(resp))))
 }
@@ -84,11 +112,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

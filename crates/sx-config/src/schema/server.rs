@@ -23,6 +23,10 @@ pub struct RateLimitConfig {
     pub enabled: bool,
 }
 
+const fn default_long_request_timeout() -> Duration {
+    Duration::from_secs(600)
+}
+
 /// Configuration for the public-facing HTTP server.
 ///
 /// All fields are required. `bind_addr` is parsed as a [`SocketAddr`] so an
@@ -41,6 +45,12 @@ pub struct ServerConfig {
     /// Per-request total timeout.
     #[serde_as(as = "DurationSeconds<u64>")]
     pub request_timeout: Duration,
+
+    /// Timeout for the few synchronous endpoints that wait on a language
+    /// model or on scanners (copilot chat, finding analysis, pentest runs).
+    #[serde_as(as = "DurationSeconds<u64>")]
+    #[serde(default = "default_long_request_timeout")]
+    pub long_request_timeout: Duration,
 
     /// Maximum body size in bytes. Must be greater than zero.
     #[validate(range(min = 1))]
@@ -64,6 +74,12 @@ impl ServerConfig {
             return Err(crate::ConfigError::invalid(
                 "server.request_timeout",
                 "must be greater than zero",
+            ));
+        }
+        if self.long_request_timeout < self.request_timeout {
+            return Err(crate::ConfigError::invalid(
+                "server.long_request_timeout",
+                "must not be shorter than server.request_timeout",
             ));
         }
         if self.rate_limit.burst > self.rate_limit.limit_per_minute {

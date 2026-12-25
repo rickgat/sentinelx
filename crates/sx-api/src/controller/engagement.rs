@@ -14,8 +14,8 @@ use crate::extractor::tenant::TenantScope;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::AppState;
 use crate::view::engagement_view::{
-    CloneEngagementRequest, CreateEngagementView, EngagementAbortRequest, EngagementView,
-    UpdateEngagementView,
+    CloneEngagementRequest, CreateEngagementView, DomainVerificationView, EngagementAbortRequest,
+    EngagementView, UpdateEngagementView,
 };
 use crate::view::envelope::ApiResponse;
 use crate::view::pagination::{PageQuery, PageView};
@@ -184,6 +184,23 @@ pub async fn complete(
     Ok(Json(ApiResponse::ok(e)))
 }
 
+/// `GET /v1/engagements/{id}/domain-verification` — proof-of-control status
+/// per target, including the DNS TXT record to publish.
+pub async fn domain_verification(
+    State(state): State<AppState>,
+    scope: TenantScope,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<DomainVerificationView>>, ApiError> {
+    require_permission(&user, "engagement:read")?;
+    let v = state
+        .engagement_transitions
+        .domain_verification(&scope.tenant_id, &id)
+        .await
+        .map_err(map_engagement)?;
+    Ok(Json(ApiResponse::ok(v)))
+}
+
 /// Permission required to approve an engagement for activation.
 ///
 /// Deliberately distinct from `engagement:write` (create / patch) and
@@ -250,11 +267,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

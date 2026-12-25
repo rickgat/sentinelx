@@ -102,6 +102,26 @@ export async function apiPost<T>(path: string, body: unknown, token: string): Pr
   return unwrap<T>(res);
 }
 
+/** Page size limit of the sx-api list endpoints. */
+const PAGE_LIMIT = 200;
+
+/** Read up to `max` rows of a paged list endpoint. */
+export async function apiGetAll<T>(path: string, token: string, max = 2000): Promise<T[]> {
+  const items: T[] = [];
+  const join = path.includes("?") ? "&" : "?";
+  while (items.length < max) {
+    const page = await apiGet<{ items: T[] }>(
+      `${path}${join}limit=${PAGE_LIMIT}&offset=${items.length}`,
+      token,
+    );
+    items.push(...page.items);
+    if (page.items.length < PAGE_LIMIT) {
+      break;
+    }
+  }
+  return items;
+}
+
 /**
  * Unauthenticated POST for public sx-api endpoints (e.g. /v1/auth/signup,
  * /v1/auth/verify-email, /v1/auth/forgot-password, /v1/auth/reset-password).
@@ -140,10 +160,11 @@ export async function apiPut<T>(path: string, body: unknown, token: string): Pro
   return unwrap<T>(res);
 }
 
-export async function apiDelete(path: string, token: string): Promise<void> {
+export async function apiDelete(path: string, token: string, body?: unknown): Promise<void> {
   const res = await fetch(joinPath(path), {
     method: "DELETE",
-    headers: buildHeaders(token, false),
+    headers: buildHeaders(token, body !== undefined),
+    body: body === undefined ? null : JSON.stringify(body),
     cache: "no-store",
   });
   if (!res.ok) {

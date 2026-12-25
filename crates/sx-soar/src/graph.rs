@@ -491,6 +491,7 @@ mod tests {
                     action: Action::EmitWebhook {
                         topic: "soar.demo".into(),
                         payload: None,
+                        url: None,
                     },
                 },
             ],

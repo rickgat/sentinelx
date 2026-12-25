@@ -137,11 +137,49 @@ const TUTORIALS: ReadonlyArray<MenuTutorial> = [
     ],
   },
   {
+    id: "operator",
+    title: "AI Operator",
+    route: "/dashboard/operator",
+    purpose:
+      "Turns a goal and the results you expect into tests, runs them after you approve, and checks each expectation against the evidence.",
+    whenToUse: [
+      "Before a release, to check a site against your own requirements.",
+      "After a fix, to confirm the same expectations now hold.",
+    ],
+    workflow: [
+      "Choose an engagement. Only targets in its scope can be tested.",
+      "Write the goal, and one expected result per line. Leave the results empty to get suggestions.",
+      "Review the plan. Each expectation shows the check behind it, and says so when there is no test for it.",
+      "Press Start testing. Progress updates by itself, and Stop ends the mission.",
+      "Read the verdicts. Each one is Met, Not met or Not checked, with the findings that decided it.",
+    ],
+    inputs: ["`POST /v1/operator/missions`, then `/start` or `/stop`."],
+    outputs: [
+      "A verdict per expectation, advice on fixes, and the measured time.",
+      "Findings, which also appear in Findings.",
+    ],
+    roles: ["analyst", "ops", "admin"],
+    faqs: [
+      {
+        q: "Does the AI decide whether my site passes?",
+        a: "No. Rules decide from the findings. The AI matches your words to checks and writes advice on how to fix what was found.",
+      },
+      {
+        q: "What does Not checked mean?",
+        a: "The engine has no test for it, or a test was refused or did not finish. It does not mean the site is safe.",
+      },
+    ],
+    references: [
+      { label: "/dashboard/engagements", href: "/dashboard/engagements" },
+      { label: "/dashboard/findings", href: "/dashboard/findings" },
+    ],
+  },
+  {
     id: "copilot",
     title: "AI Copilot",
     route: "/dashboard/copilot",
     purpose:
-      "Conversational AI assistant backed by `POST /v1/copilot/chat`. Ask about findings, controls, scans — the model reads tenant context and answers in plain language.",
+      "Conversational AI assistant backed by `POST /v1/copilot/chat`. Ask about findings, assets and priorities. SentinelX counts and ranks them; the model explains the result and cites each record.",
     whenToUse: [
       "When triaging a finding and you want a one-paragraph summary.",
       "When drafting remediation steps for a customer.",
@@ -150,7 +188,7 @@ const TUTORIALS: ReadonlyArray<MenuTutorial> = [
     workflow: [
       "Open Copilot. The transcript starts empty.",
       "Type a question and press Enter. The request goes through the `/api/copilot/chat` proxy so the bearer never leaves the server.",
-      "Read the response inline; transcript persists for the page lifetime.",
+      "Read the reply and open the cited findings below it. Follow-up questions keep the recent conversation in mind; the transcript lasts until you leave the page.",
       "If the provider is disabled for the tenant, the page swaps in a 422 banner instead of crashing.",
     ],
     inputs: [
@@ -158,14 +196,14 @@ const TUTORIALS: ReadonlyArray<MenuTutorial> = [
       "Session bearer attached server-side.",
     ],
     outputs: [
-      "Single-turn chat response.",
+      "A reply with links to the findings and assets it cites, and a warning when it names a CVE that is not in your data.",
       "Any HITL-eligible action surfaces in Copilot Approvals (next tutorial).",
     ],
     roles: ["analyst", "ops", "admin"],
     faqs: [
       {
         q: "Does the model see my findings?",
-        a: "It receives a sanitised context bundle for the active tenant. Sensitive fields are redacted server-side before transmission.",
+        a: "Yes, the ones your role can read: the top of the priority list, any that match your question, and totals for the rest. Emails, IP addresses and secret values are redacted first.",
       },
       {
         q: "Why did I get a 'provider disabled' banner?",

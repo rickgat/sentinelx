@@ -78,7 +78,7 @@ pub struct OidcRpLogoutQuery {
 /// Build the IdP `end_session_endpoint` URL and bounce the user agent.
 ///
 /// The SP reads the `id_token` and `sid` from the caller's session
-/// (resolved via the bearer token's `jti`), revokes the local session,
+/// (resolved via the bearer token's `sid`), revokes the local session,
 /// then returns a 302 redirect to the IdP. JSON clients can opt out of
 /// the redirect by sending `Accept: application/json`.
 pub async fn oidc_rp_logout(
@@ -87,7 +87,7 @@ pub async fn oidc_rp_logout(
     headers: HeaderMap,
     Query(_q): Query<OidcRpLogoutQuery>,
 ) -> Result<Response, ApiError> {
-    let session_id = user.claims.jti.clone();
+    let session_id = user.claims.sid.clone();
     let redirect = state
         .oidc_rp_logout
         .initiate(&session_id)

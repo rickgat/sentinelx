@@ -199,7 +199,7 @@ impl HuntService for NullHuntService {
             }
         };
         let exec_start = Instant::now();
-        let result = self.executor.run(&compiled).await;
+        let result = self.executor.run(tenant_id, &ast, &compiled).await;
         let duration_ms = u64::try_from(exec_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         match result {
             Ok(rows) => {

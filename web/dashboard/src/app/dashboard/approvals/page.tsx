@@ -1,9 +1,8 @@
 import { redirect } from "next/navigation";
 
-import { apiGet, ApiError } from "@/lib/api-client";
-import { auth } from "@/lib/auth";
+import { apiGet } from "@/lib/api-client";
 import { getAccessToken } from "@/lib/server-fetch";
-import type { Engagement, Page } from "@/lib/types";
+import type { BasApproval, Engagement, Page } from "@/lib/types";
 import { ApprovalsClient } from "./approvals-client";
 
 export default async function ApprovalsPage() {
@@ -12,24 +11,22 @@ export default async function ApprovalsPage() {
     redirect("/login");
   }
 
-  const session = await auth();
-  const defaultEmail = session?.user?.email ?? "";
-
-  let engagements: ReadonlyArray<Engagement> = [];
-  let apiAvailable = true;
-  try {
-    const page = await apiGet<Page<Engagement>>("/v1/engagements?limit=200", token);
-    engagements = page.items;
-  } catch (err) {
-    apiAvailable = false;
-    void (err instanceof ApiError);
-  }
+  const [engagements, approvals] = await Promise.allSettled([
+    apiGet<Page<Engagement>>("/v1/engagements?limit=200", token),
+    apiGet<{ items: BasApproval[] }>("/v1/bas/approvals", token),
+  ]);
 
   return (
     <ApprovalsClient
-      engagements={engagements}
-      apiAvailable={apiAvailable}
-      defaultEmail={defaultEmail}
+      engagements={engagements.status === "fulfilled" ? engagements.value.items : []}
+      initialApprovals={approvals.status === "fulfilled" ? approvals.value.items : []}
+      loadError={
+        engagements.status === "rejected"
+          ? "the engagement list could not be loaded."
+          : approvals.status === "rejected"
+            ? "recorded approvals could not be loaded."
+            : null
+      }
     />
   );
 }

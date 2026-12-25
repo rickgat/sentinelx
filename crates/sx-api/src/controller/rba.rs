@@ -150,11 +150,7 @@ fn has_permission(user: &AuthenticatedUser, perm: &str) -> bool {
     let Ok(required) = Permission::parse(perm) else {
         return false;
     };
-    user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    })
+    user.claims.permissions.iter().any(|p| p.grants(&required))
 }
 
 #[cfg(test)]

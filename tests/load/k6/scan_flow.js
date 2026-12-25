@@ -28,6 +28,8 @@ const TENANT_ID =
 
 // httpbin.org echoes arbitrary headers back; defaulting to a missing-HSTS
 // payload exercises the enrichment path the in-process SARIF test pins.
+// Active, in-window engagement whose scope covers SCAN_TARGET (required).
+const ENGAGEMENT_ID = __ENV.SX_ENGAGEMENT_ID || '';
 const SCAN_TARGET =
   __ENV.SX_SCAN_TARGET ||
   'https://httpbin.org/response-headers?X-Test=sentinelx-load';
@@ -113,7 +115,7 @@ export default function () {
   let scanId = null;
 
   group('submit scan', () => {
-    const payload = JSON.stringify({ target: SCAN_TARGET });
+    const payload = JSON.stringify({ target: SCAN_TARGET, engagement_id: ENGAGEMENT_ID });
     const start = Date.now();
     const res = http.post(`${BASE_URL}/v1/scans/http-headers`, payload, {
       headers: jsonHeaders(token),

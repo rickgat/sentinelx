@@ -59,14 +59,17 @@ use sx_api::view::grc_view::{
     GrcFindingInput, GrcPushOutcomeView, GrcPushRequest, GrcPushResource,
 };
 use sx_integrations::grc::{
-    load_secret, ComplianceEvidence, ConfigError, ConnectorError, FindingState, GrcConfigStore,
-    GrcConnectionConfig, GrcConnector, GrcDeadLetterQueue, GrcDispatcher, GrcKind,
-    InMemoryGrcConfigStore, PushOutcome, RecordingAuditSink, RetryConfig, ServiceNowConnector,
-    ServiceNowCredentials, VantaConnector, VantaCredentials,
+    load_secret, ComplianceEvidence, ConfigError, ConnectorError, DrataConnector, FindingState,
+    GrcConfigStore, GrcConnectionConfig, GrcConnector, GrcDeadLetterQueue, GrcDispatcher, GrcKind,
+    PushOutcome, RecordingAuditSink, RetryConfig, ServiceNowConnector, ServiceNowCredentials,
+    VantaConnector, VantaCredentials,
 };
-use sx_secrets::{InMemoryProvider, SecretsProvider};
+use sx_secrets::SecretsProvider;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+
+use super::doc_store::DocStore;
+use super::durable::DocGrcConfigStore;
 
 /// Bundle returned to the composition root.
 pub(crate) struct GrcBundle {
@@ -74,15 +77,18 @@ pub(crate) struct GrcBundle {
     pub grc: Arc<dyn GrcPort>,
 }
 
-/// Build the GRC adapter with the default in-memory dependencies.
+/// Build the GRC adapter.
 ///
 /// The composition root supplies a shared `reqwest::Client` so the
 /// connector path reuses the same connection pool as the rest of the
 /// outbound integrations. Tests inject a mock-server URL by routing
 /// the secrets-store path resolution through a custom `SecretsProvider`.
-pub(crate) fn build(http: Client) -> GrcBundle {
-    let secrets: Arc<dyn SecretsProvider> = Arc::new(InMemoryProvider::new());
-    let store: Arc<dyn GrcConfigStore> = Arc::new(InMemoryGrcConfigStore::new());
+pub(crate) fn build(
+    http: Client,
+    docs: Arc<dyn DocStore>,
+    secrets: Arc<dyn SecretsProvider>,
+) -> GrcBundle {
+    let store: Arc<dyn GrcConfigStore> = Arc::new(DocGrcConfigStore::new(docs));
     GrcBundle {
         grc: Arc::new(GrcAdapter::new(
             store,
@@ -166,9 +172,7 @@ impl GrcAdapter {
         Ok((row, secret))
     }
 
-    /// Materialise a vendor connector from `(row, secret)`. Drata stays
-    /// stubbed for the MVP — every call surfaces
-    /// [`ConnectorError::Unimplemented`].
+    /// Materialise a vendor connector from `(row, secret)`.
     fn build_connector(
         &self,
         row: &GrcConnectionConfig,
@@ -181,7 +185,14 @@ impl GrcAdapter {
                         .map_err(connector_error_to_port_error)?;
                 Ok(Arc::new(c))
             }
-            GrcKind::Drata => Ok(Arc::new(sx_integrations::grc::DrataConnector::new())),
+            GrcKind::Drata => {
+                let url = row.instance_url.as_deref().ok_or_else(|| {
+                    GrcPortError::Invalid("drata row missing instance_url".to_owned())
+                })?;
+                let c = DrataConnector::new(self.http.clone(), url, secret)
+                    .map_err(connector_error_to_port_error)?;
+                Ok(Arc::new(c))
+            }
             GrcKind::ServiceNow => {
                 let instance_url = row.instance_url.clone().ok_or_else(|| {
                     GrcPortError::Invalid("servicenow row missing instance_url".to_owned())
@@ -221,7 +232,7 @@ fn config_error_to_port_error(err: ConfigError) -> GrcPortError {
     match err {
         ConfigError::NotFound | ConfigError::MissingSecret { .. } => GrcPortError::NotFound,
         ConfigError::SecretsUnauthorized => GrcPortError::Unauthorized,
-        ConfigError::Secrets(m) => GrcPortError::Dependency(m),
+        ConfigError::Secrets(m) | ConfigError::Store(m) => GrcPortError::Dependency(m),
         ConfigError::Invalid(m) => GrcPortError::Invalid(m),
     }
 }
@@ -307,16 +318,6 @@ impl GrcPort for GrcAdapter {
         let kind_parsed = GrcKind::from_wire(kind)
             .ok_or_else(|| GrcPortError::Invalid(format!("unknown kind `{kind}`")))?;
         let (row, secret) = self.resolve_row(tenant_id, kind_parsed).await?;
-        // Drata stays stubbed: synthesise a failed probe with a wire
-        // error code so the dashboard renders a clear "not yet
-        // supported" message without surfacing a generic 5xx.
-        if kind_parsed == GrcKind::Drata {
-            return Ok(GrcConnectionTestView {
-                kind: kind.to_owned(),
-                ok: false,
-                error_code: Some("unimplemented".into()),
-            });
-        }
         let connector = self.build_connector(&row, secret)?;
         let probe = synthetic_evidence(tenant_id);
         match self
@@ -463,6 +464,8 @@ mod tests {
     use super::*;
     use secrecy::ExposeSecret;
     use sx_integrations::grc::GrcAuditOutcome;
+    use sx_integrations::grc::InMemoryGrcConfigStore;
+    use sx_secrets::InMemoryProvider;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -540,23 +543,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_connection_drata_reports_unimplemented_but_ok_false() {
+    async fn drata_needs_a_records_url_on_a_drata_host() {
         let (adapter, _) = build_with_secrets_routed_to("");
+        let row = |instance_url: Option<&str>| GrcConfigUpsertRequest {
+            kind: "drata".into(),
+            instance_url: instance_url.map(str::to_owned),
+            user: None,
+            secret: SecretString::from("drata-shh".to_owned()),
+        };
+        let err = adapter.upsert_config(TENANT, row(None)).await.unwrap_err();
+        assert!(matches!(err, GrcPortError::Invalid(_)));
+        let evil = "https://evil.test/custom-connections/1/resources/2/records";
         adapter
-            .upsert_config(
-                TENANT,
-                GrcConfigUpsertRequest {
-                    kind: "drata".into(),
-                    instance_url: None,
-                    user: None,
-                    secret: SecretString::from("drata-shh".to_owned()),
-                },
-            )
+            .upsert_config(TENANT, row(Some(evil)))
             .await
             .unwrap();
-        let view = adapter.test_connection(TENANT, "drata").await.unwrap();
-        assert!(!view.ok);
-        assert_eq!(view.error_code.as_deref(), Some("unimplemented"));
+        // The stored key is never sent to a host that is not Drata's.
+        let err = adapter.test_connection(TENANT, "drata").await.unwrap_err();
+        assert!(matches!(err, GrcPortError::Invalid(m) if m.contains("drata.com")));
     }
 
     #[tokio::test]

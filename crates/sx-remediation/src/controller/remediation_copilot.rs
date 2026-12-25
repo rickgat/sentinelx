@@ -186,7 +186,7 @@ fn parse_llm_output(raw: &str) -> Result<LlmOutput, RemediationError> {
     Ok(parsed)
 }
 
-fn strip_code_fence(s: &str) -> &str {
+pub(crate) fn strip_code_fence(s: &str) -> &str {
     let s = s.trim();
     let stripped = s
         .strip_prefix("```json")

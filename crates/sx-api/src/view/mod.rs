@@ -41,6 +41,7 @@ pub mod log_ingest_view;
 pub mod mfa_view;
 pub mod ml_view;
 pub mod oidc_client_view;
+pub mod operator_view;
 pub mod pagination;
 pub mod pentest_view;
 pub mod plugins_view;

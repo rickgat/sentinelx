@@ -195,9 +195,10 @@ test.describe("LOW-008-FU1: RBA devices pick → revoke flow", () => {
     // Success toast — the client pushes a `kind: "success"` toast with
     // the short fp pill in the message body.
     await expect(
-      page.getByText(
-        new RegExp(`Device .*${FP_HASH.slice(-8)}.*revoked`, "i"),
-      ),
+      // The toast text appears twice: on screen and in the live region.
+      page
+        .getByText(new RegExp(`Device .*${FP_HASH.slice(-8)}.*revoked`, "i"))
+        .first(),
     ).toBeVisible({ timeout: 10_000 });
 
     // The dialog closes after a successful revoke.

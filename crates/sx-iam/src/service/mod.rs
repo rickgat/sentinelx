@@ -5,6 +5,7 @@
 //! `JwtIssuer`, `JwtValidator`, and (downstream) Redis-backed
 //! `LoginAttemptTracker` impls; tests can swap in mocks.
 
+pub mod builtin_role;
 pub mod client_assertion;
 pub mod clock;
 pub mod impossible_travel;

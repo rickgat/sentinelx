@@ -108,6 +108,7 @@ fn build_schemas() -> Value {
         schemas_chunk_i(),
         schemas_chunk_j(),
         schemas_chunk_pentest(),
+        schemas_chunk_operator(),
     ] {
         if let Value::Object(obj) = chunk {
             for (k, v) in obj {
@@ -462,15 +463,48 @@ fn schemas_chunk_e() -> Value {
             "type": "object",
             "required": ["prompt"],
             "properties": {
-                "prompt": { "type": "string", "minLength": 1 }
+                "prompt": { "type": "string", "minLength": 1, "maxLength": 4000 },
+                "history": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "description": "Preceding turns, oldest first.",
+                    "items": {
+                        "type": "object",
+                        "required": ["role", "content"],
+                        "properties": {
+                            "role": { "type": "string", "enum": ["user", "assistant"] },
+                            "content": { "type": "string", "maxLength": 12000 }
+                        }
+                    }
+                }
             }
         },
         "CopilotChatResponse": {
             "type": "object",
-            "required": ["reply", "model"],
+            "required": ["reply", "model", "sources", "unverified_cves"],
             "properties": {
                 "reply": { "type": "string" },
-                "model": { "type": "string" }
+                "model": { "type": "string" },
+                "sources": {
+                    "type": "array",
+                    "description": "Workspace records cited in the reply as [F1] or [A1].",
+                    "items": {
+                        "type": "object",
+                        "required": ["reference", "kind", "id", "title"],
+                        "properties": {
+                            "reference": { "type": "string" },
+                            "kind": { "type": "string", "enum": ["finding", "asset"] },
+                            "id": { "type": "string" },
+                            "title": { "type": "string" },
+                            "severity": { "type": "string" }
+                        }
+                    }
+                },
+                "unverified_cves": {
+                    "type": "array",
+                    "description": "CVE ids the model added that are not in workspace data or the conversation.",
+                    "items": { "type": "string" }
+                }
             }
         },
         "CopilotApprovalDecide": {
@@ -753,9 +787,14 @@ fn schemas_chunk_g() -> Value {
         },
         "ScanHttpHeadersRequest": {
             "type": "object",
-            "required": ["url"],
+            "required": ["target", "engagement_id"],
             "properties": {
-                "url": { "type": "string", "format": "uri" }
+                "target": { "type": "string", "description": "Host or URL to probe." },
+                "engagement_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Active, in-window engagement whose scope covers the target."
+                }
             }
         },
         "ApiDastScanRequest": {
@@ -1323,7 +1362,17 @@ fn schemas_chunk_pentest() -> Value {
                     "items": { "type": "string" },
                     "description": "Optional snake_case phase subset; empty runs the full plan."
                 },
-                "dast_api": { "$ref": "#/components/schemas/PentestDastApiRequest" }
+                "dast_api": { "$ref": "#/components/schemas/PentestDastApiRequest" },
+                "code_scan": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Source tree for the code_cloud phase, relative to the tenant's directory under code_scan.root."
+                        }
+                    }
+                }
             }
         },
         "PentestDastApiRequest": {
@@ -1379,6 +1428,68 @@ fn schemas_chunk_pentest() -> Value {
                 "finding_count": { "type": "integer" },
                 "validated_count": { "type": "integer" },
                 "report": { "type": "object", "nullable": true }
+            }
+        }
+    })
+}
+
+/// Schemas for the AI test operator.
+fn schemas_chunk_operator() -> Value {
+    json!({
+        "PlanMissionRequest": {
+            "type": "object",
+            "required": ["engagement_id", "goal"],
+            "properties": {
+                "engagement_id": { "type": "string" },
+                "goal": { "type": "string", "maxLength": 1000 },
+                "expectations": {
+                    "type": "array", "maxItems": 12,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 300 },
+                    "description": "Outcomes the user expects. Empty lets the operator propose some."
+                },
+                "code_path": { "type": "string", "description": "Source tree relative to the tenant's directory under code_scan.root." },
+                "manual_estimate_minutes": { "type": "integer", "minimum": 1, "description": "The user's own figure for doing this by hand." }
+            }
+        },
+        "MissionView": {
+            "type": "object",
+            "required": ["id", "engagement_id", "engagement_name", "goal", "status", "expectations", "steps", "skipped_targets", "notes", "planned_by", "timing", "created_by", "created_at", "updated_at"],
+            "properties": {
+                "id": { "type": "string" },
+                "engagement_id": { "type": "string" },
+                "engagement_name": { "type": "string" },
+                "goal": { "type": "string" },
+                "status": { "type": "string", "enum": ["planned", "running", "concluding", "completed", "stopped", "interrupted"] },
+                "outcome": { "type": "string", "enum": ["met", "not_met", "incomplete"] },
+                "expectations": { "type": "array", "items": {
+                    "type": "object",
+                    "required": ["text", "suggested", "checks", "interpretation", "partly_untestable"],
+                    "properties": {
+                        "text": { "type": "string" },
+                        "suggested": { "type": "boolean" },
+                        "checks": { "type": "array", "items": { "type": "object" } },
+                        "interpretation": { "type": "string" },
+                        "partly_untestable": { "type": "boolean" },
+                        "verdict": { "type": "object", "properties": {
+                            "status": { "type": "string", "enum": ["met", "not_met", "not_checked"] },
+                            "reason": { "type": "string" },
+                            "evidence": { "type": "array", "items": { "type": "string" } }
+                        } }
+                    }
+                } },
+                "steps": { "type": "array", "items": { "type": "object" } },
+                "skipped_targets": { "type": "array", "items": { "type": "object" } },
+                "notes": { "type": "array", "items": { "type": "string" } },
+                "planned_by": { "type": "string" },
+                "unexpected": { "type": "array", "items": { "type": "string" }, "description": "High and critical findings that no expectation asked about." },
+                "conclusion": { "type": "string" },
+                "advice": { "type": "string", "description": "How to fix what was found, worded by the model." },
+                "advised_by": { "type": "string" },
+                "timing": { "type": "object" },
+                "created_by": { "type": "string" },
+                "started_by": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
             }
         }
     })
@@ -1449,6 +1560,7 @@ fn path_entries() -> Vec<PathEntry> {
     v.extend(identity_routes());
     v.extend(governance_routes());
     v.extend(ai_audit_routes());
+    v.extend(federation_and_admin_routes());
     v.extend(developer_routes());
     v
 }
@@ -1493,10 +1605,36 @@ fn operations_routes() -> Vec<PathEntry> {
             op_post_protected(
                 "Operations",
                 "tripKillSwitch",
-                "Trip the global safety kill-switch.",
-                "Halts all BAS/red-team execution platform-wide. Requires bearer token with \
-             `safety:write`. Side effect: pauses scheduled runs and marks safety state as \
-             tripped (audit-logged). Idempotent.",
+                "Trip the safety kill-switch.",
+                "Stops every scan and simulation of the caller's tenant, including running \
+             ones, until two people release it. Requires `safety:trip`. Survives restarts \
+             and is audit-logged with the reason. Idempotent.",
+                "KillSwitchRequest",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/safety/kill-switch",
+            op_list_protected(
+                "Operations",
+                "getKillSwitch",
+                "Read the safety kill-switch.",
+                "Whether the tenant's scans are stopped, by whom, why, and who asked for the \
+             release. Any signed-in user of the tenant may read it.",
+                "GenericData",
+                &[],
+            ),
+        ),
+        PathEntry::new(
+            "DELETE",
+            "/v1/safety/kill-switch",
+            op_post_protected(
+                "Operations",
+                "releaseKillSwitch",
+                "Release the safety kill-switch.",
+                "Two different people with `safety:trip` must call this: the first call records \
+             the request, the second one releases. Audit-logged with the reason.",
                 "KillSwitchRequest",
                 "GenericData",
             ),
@@ -1650,6 +1788,19 @@ fn engagement_routes() -> Vec<PathEntry> {
             ),
         ),
         PathEntry::new(
+            "GET",
+            "/v1/engagements/{id}/domain-verification",
+            op_get_one_protected(
+                "Engagement",
+                "getEngagementDomainVerification",
+                "Show proof-of-control status for each target.",
+                "Lists every in-scope target with its ownership status and, for domains, the DNS TXT \
+             record to publish. When the operator requires verification, activation is refused \
+             (409) until all targets are satisfied. Requires bearer token (`engagement:read`).",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
             "POST",
             "/v1/engagements/{id}/clone",
             op_action_protected(
@@ -1796,11 +1947,25 @@ fn engagement_routes() -> Vec<PathEntry> {
             op_post_protected(
                 "Engagement",
                 "copilotChat",
-                "Send a single-turn prompt to the AI Copilot.",
-                "Returns a model reply. Subject to per-tenant rate limits and an optional \
-             approval step for high-risk tool calls. Requires bearer token (`copilot:use`).",
+                "Ask the AI Copilot a question about the workspace.",
+                "Returns a reply grounded in the tenant's findings and assets, with the records it \
+             cites. Data is included only when the caller also holds `finding:read` or \
+             `asset:read`. Subject to per-tenant rate limits. Requires bearer token \
+             (`copilot:use`).",
                 "CopilotChatRequest",
                 "CopilotChatResponse",
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/findings/{id}/ai-analysis",
+            op_action_protected(
+                "Engagement",
+                "analyzeFinding",
+                "Interpret a finding with the AI copilot.",
+                "Returns a plain-language explanation, business impact and next action, plus cited \
+             vendor remediation when the finding carries a CVE. Advisory only. Requires bearer \
+             token (`finding:read` and `copilot:use`).",
             ),
         ),
         PathEntry::new(
@@ -2021,14 +2186,15 @@ fn discovery_routes() -> Vec<PathEntry> {
                 "Discovery",
                 "listAssets",
                 "List assets in the caller's tenant.",
-                "Returns paginated assets. Supports `limit`, `offset`, `kind`, `tag` query \
-             filters. Requires bearer token (`asset:read`).",
+                "Returns paginated assets. Supports `limit`, `offset`, `kind`, `source`, \
+             `engagement_id` query filters. Requires bearer token (`asset:read`).",
                 "Asset",
                 &[
                     query_int("limit"),
                     query_int("offset"),
                     query_string("kind"),
-                    query_string("tag"),
+                    query_string("source"),
+                    query_string("engagement_id"),
                 ],
             ),
         ),
@@ -2126,7 +2292,8 @@ fn discovery_routes() -> Vec<PathEntry> {
                 "runHttpHeadersScan",
                 "Run an HTTP-headers scan.",
                 "Fetches a URL and audits HTTP security headers (CSP, HSTS, X-Content-Type, …). \
-             Requires bearer token (`scan:write`).",
+             `engagement_id` is mandatory: the target must be authorised by an active, in-window \
+             engagement. Requires bearer token (`scan:write`).",
                 "ScanHttpHeadersRequest",
                 "GenericData",
             ),
@@ -2509,6 +2676,69 @@ fn offensive_routes() -> Vec<PathEntry> {
              (`pentest:read`).",
                 "PentestRunView",
                 &[path_string("id")],
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/operator/missions",
+            op_post_protected(
+                "Pentest",
+                "planOperatorMission",
+                "Plan an AI-operated test mission.",
+                "Turns a goal and expected outcomes into a plan to review: targets from the \
+             engagement scope, and the check behind each expectation. Touches no target. \
+             Requires bearer token (`pentest:run`, `copilot:use`, `engagement:read`).",
+                "PlanMissionRequest",
+                "MissionView",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/operator/missions",
+            op_list_protected(
+                "Pentest",
+                "listOperatorMissions",
+                "List AI-operated test missions.",
+                "Recent missions of the caller's tenant, newest first. Requires bearer token \
+             (`pentest:read`).",
+                "MissionView",
+                &[],
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/operator/missions/{id}",
+            op_get_one_with_params(
+                "Pentest",
+                "getOperatorMission",
+                "Get an AI-operated test mission.",
+                "Plan, live step progress, a verdict per expectation, advice on fixes and \
+             measured times. Requires bearer token (`pentest:read`).",
+                "MissionView",
+                &[path_string("id")],
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/operator/missions/{id}/start",
+            op_action_protected(
+                "Pentest",
+                "startOperatorMission",
+                "Start a planned mission.",
+                "Runs the reviewed plan in the background through the pentest engine, under \
+             the engagement's scope, rules of engagement and kill switch. Requires bearer \
+             token (`pentest:run`).",
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/operator/missions/{id}/stop",
+            op_action_protected(
+                "Pentest",
+                "stopOperatorMission",
+                "Stop a running mission.",
+                "Running tests are cut short and the rest never start. Requires bearer token \
+             (`pentest:run`).",
             ),
         ),
     ]
@@ -3863,6 +4093,269 @@ fn ai_audit_routes() -> Vec<PathEntry> {
     ]
 }
 
+#[allow(clippy::too_many_lines)] // one entry per route
+fn federation_and_admin_routes() -> Vec<PathEntry> {
+    vec![
+        PathEntry::new(
+            "GET",
+            "/.well-known/openid-configuration",
+            op_public_get(
+                "Identity",
+                "openidConfiguration",
+                "OIDC discovery document.",
+                "Advertises the logout endpoints and the JWKS. **Public** endpoint.",
+                "GenericData",
+                &[],
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/.well-known/jwks.json",
+            op_public_get(
+                "Identity",
+                "jwks",
+                "Public signing keys.",
+                "Keys that verify the tokens this server issues. **Public** endpoint.",
+                "GenericData",
+                &[],
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/oauth/token",
+            op_public_post(
+                "Identity",
+                "oauthToken",
+                "OAuth2 client-credentials token.",
+                "Authenticates a registered client by secret or signed assertion. **Public** endpoint.",
+                "GenericRequest",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/auth/oidc/logout",
+            op_get_one_protected(
+                "Identity",
+                "oidcLogoutUrl",
+                "Upstream logout URL.",
+                "Returns the identity provider URL that ends the upstream session. Requires bearer token.",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/auth/oidc/back-channel-logout",
+            op_public_post(
+                "Identity",
+                "oidcBackChannelLogout",
+                "OIDC back-channel logout receiver.",
+                "Authenticated by the signed `logout_token`. **Public** endpoint.",
+                "GenericRequest",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/auth/oidc/front-channel-logout",
+            op_public_get(
+                "Identity",
+                "oidcFrontChannelLogout",
+                "OIDC front-channel logout receiver.",
+                "Loaded by the identity provider with `iss` and `sid`. **Public** endpoint.",
+                "GenericData",
+                &[query_string("iss"), query_string("sid")],
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/auth/saml/back-channel-logout",
+            op_public_post(
+                "Identity",
+                "samlBackChannelLogout",
+                "SAML back-channel logout receiver.",
+                "Authenticated by the signed SAML `LogoutRequest`. **Public** endpoint.",
+                "GenericRequest",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/admin/saml/idp",
+            op_get_one_protected(
+                "Identity",
+                "getSamlIdp",
+                "Read the SAML identity provider.",
+                "Returns the configuration of the tenant. Requires bearer token.",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "PUT",
+            "/v1/admin/saml/idp",
+            op_mutate_protected_with_params(
+                "Identity",
+                "putSamlIdp",
+                "Configure the SAML identity provider.",
+                "Replaces the configuration of the tenant. Requires bearer token.",
+                "GenericRequest",
+                "GenericData",
+                &[],
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/admin/oidc/clients/{client_id}/rotate-secret",
+            op_action_protected(
+                "Identity",
+                "rotateOidcClientSecret",
+                "Issue a new client secret.",
+                "The new secret is shown once. Requires bearer token.",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/iam/webauthn/aaguid-policy",
+            op_get_one_protected(
+                "Identity",
+                "listAaguidPolicy",
+                "List authenticator model rules.",
+                "Which authenticator models may register. Requires bearer token.",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "PUT",
+            "/v1/iam/webauthn/aaguid-policy/{aaguid}",
+            op_mutate_protected_with_params(
+                "Identity",
+                "putAaguidPolicy",
+                "Set an authenticator model rule.",
+                "Allows or blocks one authenticator model. Requires bearer token.",
+                "GenericRequest",
+                "GenericData",
+                &[path_string("aaguid")],
+            ),
+        ),
+        PathEntry::new(
+            "DELETE",
+            "/v1/iam/webauthn/aaguid-policy/{aaguid}",
+            op_delete_with_params(
+                "Identity",
+                "deleteAaguidPolicy",
+                "Remove an authenticator model rule.",
+                "Requires bearer token.",
+                &[path_string("aaguid")],
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/iam/webauthn/mds-status",
+            op_get_one_protected(
+                "Identity",
+                "webauthnMdsStatus",
+                "FIDO metadata status.",
+                "Age and size of the FIDO metadata copy. Requires bearer token.",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/iam/webauthn/mds-refresh",
+            op_post_protected(
+                "Identity",
+                "webauthnMdsRefresh",
+                "Refresh the FIDO metadata.",
+                "Requires bearer token.",
+                "GenericRequest",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/iam/webauthn/credentials",
+            op_get_one_protected(
+                "Identity",
+                "listWebauthnCredentials",
+                "List registered passkeys.",
+                "Requires bearer token.",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/engagements/{id}/activate",
+            op_action_protected(
+                "Engagement",
+                "activateEngagement",
+                "Activate an approved engagement.",
+                "Starts the engagement once it has the approvals its intensity needs. Requires bearer token (`engagement:write`).",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/scans/{id}",
+            op_get_one_with_params(
+                "Discovery",
+                "getScan",
+                "Fetch one scan.",
+                "Returns a stored HTTP-headers scan with its findings. Requires bearer token (`scans:read`).",
+                "GenericData",
+                &[path_string("id")],
+            ),
+        ),
+        PathEntry::new(
+            "PUT",
+            "/v1/admin/log-ingest/tiers/{tenant_id}",
+            op_mutate_protected_with_params(
+                "Discovery",
+                "setLogIngestTier",
+                "Set the log-ingest tier of a tenant.",
+                "Body: `tier` (free, pro or enterprise) and an optional `override_rate_per_sec`. Requires bearer token.",
+                "GenericRequest",
+                "GenericData",
+                &[path_string("tenant_id")],
+            ),
+        ),
+        PathEntry::new(
+            "POST",
+            "/v1/runtime/k8s/admit",
+            op_public_post(
+                "Detection",
+                "k8sAdmit",
+                "Kubernetes admission webhook.",
+                "Called by the cluster API server with an `AdmissionReview`. **Public** endpoint.",
+                "GenericRequest",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "GET",
+            "/v1/admin/runtime/k8s/policies",
+            op_get_one_protected(
+                "Detection",
+                "getK8sPolicy",
+                "Read the admission policy.",
+                "Requires bearer token (`runtime:read`).",
+                "GenericData",
+            ),
+        ),
+        PathEntry::new(
+            "PUT",
+            "/v1/admin/runtime/k8s/policies",
+            op_mutate_protected_with_params(
+                "Detection",
+                "putK8sPolicy",
+                "Replace the admission policy.",
+                "Requires bearer token (`runtime:write`).",
+                "GenericRequest",
+                "GenericData",
+                &[],
+            ),
+        ),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // Module: Developer — OpenAPI, plugins, chaos, risk tuning, bug bounty,
 // notifications, autonomy/threat-network, collab tokens, SOAR, health.
@@ -4717,6 +5210,44 @@ mod tests {
         }
     }
 
+    /// Every route in the router is documented, with every method it takes.
+    #[test]
+    fn document_covers_every_route() {
+        let source = include_str!("../router.rs");
+        let source = source.split("mod tests {").next().unwrap();
+        let source: String = source
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        let doc = build_document();
+        let mut missing = Vec::new();
+        for route in source.split(".route(").skip(1) {
+            let mut parts = route.splitn(3, '"');
+            let (_, Some(path), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let documented: Vec<String> = path
+                .split('/')
+                .map(|s| {
+                    s.strip_prefix(':')
+                        .map_or_else(|| s.to_owned(), |p| format!("{{{p}}}"))
+                })
+                .collect();
+            let documented = documented.join("/").replace("{any_id}", "{id}");
+            for method in ["get", "post", "put", "patch", "delete"] {
+                let handled =
+                    rest.match_indices(&format!("{method}(controller::"))
+                        .any(|(at, _)| {
+                            !rest[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                        });
+                if handled && doc["paths"][&documented].get(method).is_none() {
+                    missing.push(format!("{method} {documented}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "undocumented routes: {missing:#?}");
+    }
+
     #[test]
     fn document_covers_the_required_endpoints() {
         let doc = build_document();
@@ -4764,6 +5295,8 @@ mod tests {
             "/v1/reports",
             "/v1/soar/workflows",
             "/v1/pentest/runs",
+            "/v1/operator/missions",
+            "/v1/operator/missions/{id}/start",
         ] {
             assert!(paths.contains_key(required), "missing path {required}");
         }

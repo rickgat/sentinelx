@@ -28,7 +28,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use sx_iam::domain::Permission;
 
-use crate::controller::map_phase3;
+use crate::controller::{map_phase3, require_may_grant};
 use crate::error::ApiError;
 use crate::extractor::json::ValidatedJson;
 use crate::extractor::tenant::TenantScope;
@@ -71,6 +71,7 @@ pub async fn create(
     ValidatedJson(req): ValidatedJson<CreateRoleRequestView>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_permission(&user, "admin:roles")?;
+    require_may_grant(&user, req.permissions.iter().map(String::as_str))?;
     let resp = state
         .roles
         .create(&scope.tenant_id, req)
@@ -106,6 +107,19 @@ pub async fn assign(
     ValidatedJson(req): ValidatedJson<AssignRolesRequestView>,
 ) -> Result<Json<ApiResponse<AssignRolesResponseView>>, ApiError> {
     require_permission(&user, "admin:roles")?;
+    let catalogue = state
+        .roles
+        .list(&scope.tenant_id)
+        .await
+        .map_err(map_roles_error)?;
+    require_may_grant(
+        &user,
+        catalogue
+            .roles
+            .iter()
+            .filter(|r| req.role_ids.iter().any(|id| id.eq_ignore_ascii_case(&r.id)))
+            .flat_map(|r| r.permissions.iter().map(String::as_str)),
+    )?;
     let resp = state
         .roles
         .assign(&scope.tenant_id, &user_id, req)
@@ -136,11 +150,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

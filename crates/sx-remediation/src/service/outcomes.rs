@@ -331,6 +331,22 @@ impl InMemoryRemediationOutcomesService {
         Arc::new(self)
     }
 
+    /// Load previously recorded history, oldest first.
+    pub fn import(
+        &self,
+        outcomes: impl IntoIterator<Item = RemediationOutcome>,
+        regressions: impl IntoIterator<Item = RegressionEvent>,
+    ) {
+        for o in outcomes {
+            let key = Self::key(o.tenant_id, &o.asset_id, &o.check_id);
+            self.outcomes.entry(key).or_default().push(o);
+        }
+        for r in regressions {
+            let key = Self::key(r.tenant_id, &r.asset_id, &r.check_id);
+            self.regressions.entry(key).or_default().push(r);
+        }
+    }
+
     fn key(tenant_id: Uuid, asset_id: &str, check_id: &str) -> OutcomeKey {
         (tenant_id, asset_id.to_owned(), check_id.to_owned())
     }

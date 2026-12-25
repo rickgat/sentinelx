@@ -90,6 +90,27 @@ impl LogIngestService {
         self.registry.source_types()
     }
 
+    /// Normalise `payload` into an event of `tenant_id` without storing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogIngestError`] for an unknown source or a payload its
+    /// parser refuses.
+    pub fn parse(
+        &self,
+        tenant_id: &str,
+        source: &str,
+        payload: &str,
+    ) -> Result<OcsfEvent, LogIngestError> {
+        let parser = self
+            .registry
+            .get(source)
+            .ok_or_else(|| LogIngestError::UnknownSource(source.to_owned()))?;
+        let mut event = parser.parse(payload)?;
+        tenant_id.clone_into(&mut event.metadata.tenant_id);
+        Ok(event)
+    }
+
     /// Parse + store a single payload.
     ///
     /// Stamps `metadata.tenant_id` from the caller, fans to the
@@ -102,12 +123,7 @@ impl LogIngestService {
         source: &str,
         payload: &str,
     ) -> Result<(), LogIngestError> {
-        let parser = self
-            .registry
-            .get(source)
-            .ok_or_else(|| LogIngestError::UnknownSource(source.to_owned()))?;
-        let mut event = parser.parse(payload)?;
-        tenant_id.clone_into(&mut event.metadata.tenant_id);
+        let event = self.parse(tenant_id, source, payload)?;
 
         if let Some(hook) = &self.correlation_hook {
             hook.on_event(&event);

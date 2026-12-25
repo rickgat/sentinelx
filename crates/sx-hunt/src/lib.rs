@@ -122,6 +122,7 @@ pub mod audit_bridge;
 pub mod compile;
 pub mod error;
 pub mod executor;
+pub mod local;
 pub mod parser;
 pub mod schema;
 pub mod service;

@@ -11,13 +11,15 @@
 //!    using `tokio::select!`. On kill, return [`SimulationOutcome::Killed`].
 //! 4. Aggregate the [`StepResult`] into [`SimulationOutcome::Simulated`].
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use tracing::{info, warn};
 
 use crate::error::BasError;
 use crate::model::simulation::{
-    EvidenceSink, InMemoryEvidenceSink, SimulationOutcome, SimulationRequest,
+    EvidenceRecord, EvidenceSink, InMemoryEvidenceSink, SimulationOutcome, SimulationRequest,
     SimulationStepContext, StepResult,
 };
 use crate::service::registry::TechniqueRegistry;
@@ -66,15 +68,38 @@ impl RunSimulationUseCase {
     }
 
     /// Execute the simulation.
+    ///
+    /// # Errors
+    /// See [`Self::execute_counted`].
+    pub async fn execute(&self, req: SimulationRequest) -> Result<SimulationOutcome, BasError> {
+        Ok(self.execute_counted(req).await?.0)
+    }
+
+    /// Execute the simulation and report how many evidence records this run
+    /// wrote.
+    ///
+    /// # Errors
+    /// Unknown technique, a kill-switch lookup failure, or a technique error.
+    /// A denial by the safety pipeline is an outcome, not an error.
     // Linear orchestration (resolve → safety pipeline → race → finalize); the
     // complexity comes from the structured tokio::select! arms, not branching.
     #[allow(clippy::cognitive_complexity)]
-    pub async fn execute(&self, req: SimulationRequest) -> Result<SimulationOutcome, BasError> {
+    pub async fn execute_counted(
+        &self,
+        req: SimulationRequest,
+    ) -> Result<(SimulationOutcome, u32), BasError> {
         // 1. Resolve.
         let technique = self
             .registry
             .get(&req.technique_id)
             .ok_or_else(|| BasError::TechniqueNotFound(req.technique_id.clone()))?;
+
+        // Subscribe before the pipeline looks at the switch, so a trip between
+        // the check and the race below is not missed.
+        let kill_signal = self
+            .pipeline
+            .kill_switch()
+            .signal(req.tenant_id, req.engagement_id);
 
         // 2. Safety pipeline.
         if let Err(e) = self.pipeline.evaluate(&req, &technique).await {
@@ -85,21 +110,27 @@ impl RunSimulationUseCase {
                 reason = %e,
                 "simulation denied by safety pipeline",
             );
-            return Ok(SimulationOutcome::Denied {
-                technique_id: technique.id().to_owned(),
-                reason: e.to_string(),
-            });
+            return Ok((
+                SimulationOutcome::Denied {
+                    technique_id: technique.id().to_owned(),
+                    reason: e.to_string(),
+                },
+                0,
+            ));
         }
 
         // 3. Race technique future against kill switch.
-        let kill_signal = self.pipeline.kill_switch().signal();
+        let evidence = Arc::new(CountingSink {
+            inner: Arc::clone(&self.evidence_sink),
+            written: AtomicU32::new(0),
+        });
         let ctx = SimulationStepContext {
             tenant_id: req.tenant_id,
             engagement_id: req.engagement_id,
             mode: req.mode,
             kill_switch_signal: Arc::clone(&kill_signal),
             deadline: req.deadline,
-            evidence_sink: Arc::clone(&self.evidence_sink),
+            evidence_sink: Arc::clone(&evidence) as Arc<dyn EvidenceSink>,
         };
 
         info!(
@@ -160,7 +191,23 @@ impl RunSimulationUseCase {
         let _ = StepResult::Skipped {
             reason: String::new(),
         };
-        Ok(outcome)
+        Ok((outcome, evidence.written.load(Ordering::Relaxed)))
+    }
+}
+
+/// Forwards to the configured sink, counting this run's records.
+#[derive(Debug)]
+struct CountingSink {
+    inner: Arc<dyn EvidenceSink>,
+    written: AtomicU32,
+}
+
+#[async_trait]
+impl EvidenceSink for CountingSink {
+    async fn record(&self, record: EvidenceRecord) -> Result<(), BasError> {
+        self.inner.record(record).await?;
+        self.written.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 

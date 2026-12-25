@@ -28,7 +28,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use sx_iam::domain::Permission;
 
-use crate::controller::map_phase3;
+use crate::controller::{map_phase3, require_tenant};
 use crate::error::ApiError;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::state::AppState;
@@ -45,6 +45,7 @@ pub async fn rotate_dek(
     if body.tenant_id.trim().is_empty() {
         return Err(ApiError::Unprocessable("tenant_id is required".into()));
     }
+    require_tenant(&user, &body.tenant_id)?;
     if let Some(v) = body.target_version {
         if v == 0 {
             return Err(ApiError::Unprocessable("target_version must be > 0".into()));
@@ -68,6 +69,7 @@ pub async fn rotation_progress(
     if q.tenant_id.trim().is_empty() {
         return Err(ApiError::Unprocessable("tenant_id is required".into()));
     }
+    require_tenant(&user, &q.tenant_id)?;
     let view = state
         .dek_rotation_admin
         .rotation_progress(&q.tenant_id)
@@ -82,11 +84,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

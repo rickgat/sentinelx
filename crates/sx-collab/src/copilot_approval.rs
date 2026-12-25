@@ -322,8 +322,8 @@ pub enum CopilotApprovalError {
 }
 
 /// Internal record kept in the in-memory queue.
-#[derive(Debug, Clone)]
-struct ApprovalRecord {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRecord {
     token: ApprovalToken,
     tenant_id: TenantScope,
     proposer: CopilotProposer,
@@ -461,6 +461,26 @@ impl InMemoryCopilotApprovalService {
         self.inner
             .lock()
             .map_err(|_| CopilotApprovalError::Internal("approval lock poisoned".to_owned()))
+    }
+
+    /// Load a record previously returned by [`Self::export`].
+    ///
+    /// # Errors
+    /// [`CopilotApprovalError::Internal`] when the store is poisoned.
+    pub fn import(&self, record: ApprovalRecord) -> Result<(), CopilotApprovalError> {
+        self.lock_records()?.insert(record.token.0, record);
+        Ok(())
+    }
+
+    /// The full record behind `token`, for a durable store to persist.
+    ///
+    /// # Errors
+    /// [`CopilotApprovalError::NotFound`] for an unknown token.
+    pub fn export(&self, token: ApprovalToken) -> Result<ApprovalRecord, CopilotApprovalError> {
+        self.lock_records()?
+            .get(&token.0)
+            .cloned()
+            .ok_or(CopilotApprovalError::NotFound)
     }
 
     fn maybe_expire(record: &mut ApprovalRecord, now: OffsetDateTime) {

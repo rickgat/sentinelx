@@ -152,6 +152,33 @@ pub struct CloneEngagementRequest {
     pub new_name: Option<String>,
 }
 
+/// `GET /v1/engagements/{id}/domain-verification` response body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainVerificationView {
+    /// Whether activation is refused while a target is unverified.
+    pub required: bool,
+    /// `true` when nothing blocks activation on ownership grounds.
+    pub satisfied: bool,
+    /// One entry per in-scope target.
+    pub targets: Vec<TargetVerificationView>,
+}
+
+/// Proof-of-control status of one scope target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetVerificationView {
+    /// The scope entry.
+    pub target: String,
+    /// `verified`, `unverified`, `not_applicable` (private address, cloud
+    /// ARN, repository) or `unverifiable` (public IP).
+    pub status: String,
+    /// TXT record name to publish, for domain targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_name: Option<String>,
+    /// TXT record value to publish, for domain targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_value: Option<String>,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

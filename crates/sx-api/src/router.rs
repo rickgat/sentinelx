@@ -15,7 +15,6 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::timeout::TimeoutLayer;
 
 use crate::controller;
 use crate::middleware::auth::{auth_middleware, AuthConfig, AuthState};
@@ -111,7 +110,12 @@ pub fn build_router_with_cors(state: AppState, cors_cfg: &CorsConfig) -> Router 
             "/v1/discovery/dast/scans",
             get(controller::dast::list),
         )
-        .route("/v1/safety/kill-switch", post(controller::killswitch::trip))
+        .route(
+            "/v1/safety/kill-switch",
+            get(controller::killswitch::state)
+                .post(controller::killswitch::trip)
+                .delete(controller::killswitch::release),
+        )
         .route("/v1/bas/run", post(controller::bas::run))
         .route("/v1/bas/runs", get(controller::bas::list_runs))
         .route("/v1/bas/chains", get(controller::bas_chain::list_chains))
@@ -235,6 +239,14 @@ pub fn build_router_with_cors(state: AppState, cors_cfg: &CorsConfig) -> Router 
         )
         .route("/v1/redteam/chain", post(controller::redteam::compose))
         .route("/v1/copilot/chat", post(controller::copilot::chat))
+        .route(
+            "/v1/findings/:id/ai-analysis",
+            post(controller::copilot::analyze_finding),
+        )
+        .route(
+            "/v1/engagements/:id/domain-verification",
+            get(controller::engagement::domain_verification),
+        )
         .route(
             "/v1/admin/roles",
             get(controller::roles::list).post(controller::roles::create),
@@ -455,6 +467,22 @@ pub fn build_router_with_cors(state: AppState, cors_cfg: &CorsConfig) -> Router 
             post(controller::pentest::run).get(controller::pentest::list_runs),
         )
         .route("/v1/pentest/runs/:id", get(controller::pentest::get_run))
+        .route(
+            "/v1/operator/missions",
+            post(controller::operator::plan).get(controller::operator::list),
+        )
+        .route(
+            "/v1/operator/missions/:id",
+            get(controller::operator::get),
+        )
+        .route(
+            "/v1/operator/missions/:id/start",
+            post(controller::operator::start),
+        )
+        .route(
+            "/v1/operator/missions/:id/stop",
+            post(controller::operator::stop),
+        )
         // HIGH-010 — UEBA freeze-mode admin endpoints.
         .route(
             "/v1/admin/ueba/baseline/:user_id/freeze",
@@ -743,7 +771,10 @@ pub fn build_router_with_cors(state: AppState, cors_cfg: &CorsConfig) -> Router 
             post(controller::bugbounty::inbound),
         );
 
-    let timeout = state.server_cfg.request_timeout;
+    let timeouts = RequestTimeouts {
+        default: state.server_cfg.request_timeout,
+        long: state.server_cfg.long_request_timeout,
+    };
     let body_limit = usize_from_u64(state.server_cfg.max_body_bytes);
 
     let auth_cfg = Arc::new(AuthConfig::default());
@@ -781,7 +812,7 @@ pub fn build_router_with_cors(state: AppState, cors_cfg: &CorsConfig) -> Router 
         ))
         .layer(axum::middleware::from_fn_with_state(auth_state, auth_middleware))
         .layer(RequestBodyLimitLayer::new(body_limit))
-        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout))
+        .layer(axum::middleware::from_fn_with_state(timeouts, timeout_middleware))
         .layer(build_cors_layer(cors_cfg))
         .layer(trace::layer())
         .layer(axum::middleware::from_fn(request_id_middleware))
@@ -794,6 +825,39 @@ pub fn build_router_with_cors(state: AppState, cors_cfg: &CorsConfig) -> Router 
             sx_chaos::http::chaos_middleware,
         ))
         .with_state(state)
+}
+
+/// Per-request deadlines (see `ServerConfig`).
+#[derive(Debug, Clone, Copy)]
+struct RequestTimeouts {
+    default: std::time::Duration,
+    long: std::time::Duration,
+}
+
+/// `true` for the synchronous endpoints that wait on a model or scanners.
+fn is_long_running(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::POST
+        && (matches!(
+            path,
+            "/v1/copilot/chat" | "/v1/pentest/runs" | "/v1/operator/missions"
+        ) || (path.starts_with("/v1/findings/") && path.ends_with("/ai-analysis")))
+}
+
+/// Bound each request; an elapsed deadline drops the handler and answers 408.
+async fn timeout_middleware(
+    axum::extract::State(timeouts): axum::extract::State<RequestTimeouts>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let limit = if is_long_running(req.method(), req.uri().path()) {
+        timeouts.long
+    } else {
+        timeouts.default
+    };
+    tokio::time::timeout(limit, next.run(req))
+        .await
+        .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
 }
 
 fn usize_from_u64(v: u64) -> usize {
@@ -827,8 +891,8 @@ mod tests {
         CollabAllocateTokenPort, CollabLookupCallbacksPort, ComplianceFrameworkPort,
         CreateUserPort, CustomerAuthPort, DiscoveryPortError, EngagementPortError,
         EngagementServicePort, FindingRepositoryPort, GraphAttackPathsPort, KillSwitchPort,
-        KillSwitchTrigger, LogoutPort, MlTriagePredictPort, OidcExchangePort, Phase3PortError,
-        ProposePrInput, ProposePrOutcome, ProposePrPort, RefreshTokenPort,
+        KillSwitchState, KillSwitchTrigger, LogoutPort, MlTriagePredictPort, OidcExchangePort,
+        Phase3PortError, ProposePrInput, ProposePrOutcome, ProposePrPort, RefreshTokenPort,
         RemediationAdvisoriesPort, ReportDiffPort, ReportRenderPort, RiskPortError, RiskTuningPort,
         RiskTuningPortError, RunDiscoveryPort, ScheduleValidationInput, ScheduleValidationPort,
         SubmitThreatInput, SubmitThreatObservationPort, SubmitThreatOutcome, TenantRepositoryPort,
@@ -941,7 +1005,7 @@ mod tests {
     struct StubLogout;
     #[async_trait]
     impl LogoutPort for StubLogout {
-        async fn revoke(&self, _jti: &str) -> Result<(), IamError> {
+        async fn revoke(&self, _jti: &str, _sid: &str) -> Result<(), IamError> {
             Ok(())
         }
     }
@@ -980,11 +1044,20 @@ mod tests {
     struct StubKillSwitch;
     #[async_trait]
     impl KillSwitchPort for StubKillSwitch {
-        async fn trip(&self, _t: KillSwitchTrigger) -> Result<(), EngagementPortError> {
-            Ok(())
+        async fn trip(
+            &self,
+            _t: KillSwitchTrigger,
+        ) -> Result<KillSwitchState, EngagementPortError> {
+            Ok(KillSwitchState::default())
         }
-        async fn is_tripped(&self) -> Result<bool, EngagementPortError> {
-            Ok(false)
+        async fn release(
+            &self,
+            _t: KillSwitchTrigger,
+        ) -> Result<KillSwitchState, EngagementPortError> {
+            Ok(KillSwitchState::default())
+        }
+        async fn state(&self, _t: &str) -> Result<KillSwitchState, EngagementPortError> {
+            Ok(KillSwitchState::default())
         }
     }
     struct StubRisk;
@@ -1102,6 +1175,19 @@ mod tests {
             Err(EngagementPortError::NotFound)
         }
     }
+    struct StubAuditWrite;
+    #[async_trait]
+    impl crate::port::AuditWritePort for StubAuditWrite {
+        async fn finding_status_changed(
+            &self,
+            _t: &str,
+            _a: &str,
+            _f: &str,
+            _s: &str,
+            _c: Option<&str>,
+        ) {
+        }
+    }
     struct StubFindings;
     #[async_trait]
     impl FindingRepositoryPort for StubFindings {
@@ -1145,7 +1231,11 @@ mod tests {
     struct StubBas;
     #[async_trait]
     impl BasRunPort for StubBas {
-        async fn run(&self, _r: BasRunRequestView) -> Result<BasRunResponseView, Phase3PortError> {
+        async fn run(
+            &self,
+            _tenant: &str,
+            _r: BasRunRequestView,
+        ) -> Result<BasRunResponseView, Phase3PortError> {
             Ok(BasRunResponseView {
                 simulation_id: "sim-1".into(),
                 outcome: "simulated".into(),
@@ -1164,6 +1254,7 @@ mod tests {
         }
         async fn list(
             &self,
+            _tenant_id: &str,
             _engagement_id: Option<&str>,
             _limit: usize,
         ) -> Result<Vec<crate::view::bas_view::BasRunHistoryView>, Phase3PortError> {
@@ -1215,6 +1306,7 @@ mod tests {
         }
         async fn list(
             &self,
+            _tenant_id: &str,
             _engagement_id: Option<&str>,
             _limit: usize,
         ) -> Result<Vec<crate::view::scan_view::ScanRecord>, Phase3PortError> {
@@ -1233,21 +1325,27 @@ mod tests {
     impl ApprovalPort for StubApprovals {
         async fn record(
             &self,
+            actor: &crate::port::ApprovalActor,
             req: RecordApprovalRequest,
         ) -> Result<ApprovalView, Phase3PortError> {
             Ok(ApprovalView {
                 engagement_id: req.engagement_id,
                 technique_id: req.technique_id,
-                approver_email: req.approver_email,
+                approver_email: actor.user_id.clone(),
                 reason: req.reason,
                 recorded_at: "1970-01-01T00:00:00Z".into(),
             })
         }
-        async fn list(&self, _e: &str) -> Result<Vec<ApprovalView>, Phase3PortError> {
+        async fn list(
+            &self,
+            _tenant: &str,
+            _e: Option<&str>,
+        ) -> Result<Vec<ApprovalView>, Phase3PortError> {
             Ok(vec![])
         }
         async fn count_distinct_approvers(
             &self,
+            _tenant: &str,
             _e: &str,
             _t: &str,
         ) -> Result<u32, Phase3PortError> {
@@ -1348,6 +1446,8 @@ mod tests {
                 recipients: req.recipients,
                 enabled: true,
                 next_run_at: "1970-01-01T00:00:00Z".to_owned(),
+                last_run_at: None,
+                failure_count: 0,
             })
         }
         async fn delete(
@@ -1448,6 +1548,7 @@ mod tests {
                     bundle_key: "tenant/stub/bundles/x.zip".into(),
                     bundle_sha256: "0".repeat(64),
                     files: 0,
+                    artifacts: Vec::new(),
                 },
             )
         }
@@ -1551,7 +1652,7 @@ mod tests {
         ) -> Result<AutonomyEngineId, Phase3PortError> {
             Ok(AutonomyEngineId("engine-stub".to_owned()))
         }
-        async fn cancel(&self, _id: &AutonomyEngineId) -> Result<(), Phase3PortError> {
+        async fn cancel(&self, _t: &str, _id: &AutonomyEngineId) -> Result<(), Phase3PortError> {
             Err(Phase3PortError::NotFound)
         }
     }
@@ -1677,11 +1778,14 @@ mod tests {
             &self,
             _tenant_id: &str,
             _user_id: &str,
-            _prompt: &str,
+            _req: &crate::view::copilot_view::CopilotChatRequest,
+            _access: crate::port::CopilotDataAccess,
         ) -> Result<crate::view::copilot_view::CopilotChatResponse, Phase3PortError> {
             Ok(crate::view::copilot_view::CopilotChatResponse {
                 reply: "stub".into(),
                 model: "stub".into(),
+                sources: Vec::new(),
+                unverified_cves: Vec::new(),
             })
         }
     }
@@ -2082,6 +2186,7 @@ mod tests {
     /// log-ingest router tests keep their pre-MED-001 behaviour. The
     /// real bucket adapter lives in `sx-monolith::adapters::log_ingest`.
     struct StubLogRateLimit;
+    #[async_trait]
     impl crate::port::LogRateLimitPort for StubLogRateLimit {
         fn try_acquire(
             &self,
@@ -2096,7 +2201,7 @@ mod tests {
                 retry_after_secs: 0,
             }
         }
-        fn set_tier(
+        async fn set_tier(
             &self,
             _tenant_id: &str,
             tier: &str,
@@ -3483,6 +3588,49 @@ mod tests {
     }
 
     #[derive(Debug, Default)]
+    struct StubOperator;
+    #[async_trait]
+    impl crate::port::OperatorPort for StubOperator {
+        async fn plan(
+            &self,
+            _tenant_id: &str,
+            _actor: &str,
+            _request: crate::view::operator_view::PlanMissionRequest,
+        ) -> Result<crate::view::operator_view::MissionView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn start(
+            &self,
+            _tenant_id: &str,
+            _actor: &str,
+            _id: &str,
+        ) -> Result<crate::view::operator_view::MissionView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn stop(
+            &self,
+            _tenant_id: &str,
+            _actor: &str,
+            _id: &str,
+        ) -> Result<crate::view::operator_view::MissionView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn get(
+            &self,
+            _tenant_id: &str,
+            _id: &str,
+        ) -> Result<crate::view::operator_view::MissionView, EngagementPortError> {
+            Err(EngagementPortError::NotFound)
+        }
+        async fn list(
+            &self,
+            _tenant_id: &str,
+        ) -> Result<Vec<crate::view::operator_view::MissionView>, EngagementPortError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[derive(Debug, Default)]
     struct StubPentest;
     #[async_trait]
     impl crate::port::PentestPort for StubPentest {
@@ -3672,6 +3820,7 @@ mod tests {
             asset_bulk: Arc::new(StubAssetBulk),
             finding_bulk: Arc::new(StubFindingBulk),
             tenant_write: Arc::new(StubTenantWrite),
+            audit_write: Arc::new(StubAuditWrite),
             audit_query: Arc::new(StubAuditQuery),
             audit_replay: Arc::new(StubAuditReplay),
             remediation_tracking: Arc::new(StubRemediationTracking),
@@ -3706,6 +3855,7 @@ mod tests {
             hunt: Arc::new(StubHunt),
             ai_audit: Arc::new(StubAiAudit),
             pentest: Arc::new(StubPentest),
+            operator: Arc::new(StubOperator),
             graphsage_risk: Arc::new(StubGraphsageRisk),
             admin_user_list: Arc::new(StubAdminUserList),
             intel_feed_status: Arc::new(StubIntelFeedStatus),
@@ -3722,6 +3872,7 @@ mod tests {
                 bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                 shutdown_timeout: Duration::from_secs(5),
                 request_timeout: Duration::from_secs(10),
+                long_request_timeout: Duration::from_secs(10),
                 max_body_bytes: 1_048_576,
                 rate_limit: sx_config::schema::server::RateLimitConfig {
                     limit_per_minute: 6_000,
@@ -3986,6 +4137,100 @@ mod tests {
         let body = to_bytes(res.into_body(), 4 * 1024 * 1024).await.unwrap();
         let v = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
         (status, v)
+    }
+
+    #[tokio::test]
+    async fn finding_list_filters_are_applied_and_checked() {
+        let mut state = make_state_with_perms(&["finding:read"]);
+        state.findings = Arc::new(ThreatSeededFindings);
+        let router = build_router(state);
+        for (query, expected) in [
+            ("", 2),
+            ("?status=open", 1),
+            ("?status=open,closed&severity=critical", 2),
+            ("?status=open,closed&offset=1", 1),
+            ("?severity=low", 0),
+            ("?engagement_id=e-1", 0),
+        ] {
+            let (status, v) = get_json(router.clone(), &format!("/v1/findings{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            assert_eq!(
+                v["data"]["items"].as_array().unwrap().len(),
+                expected,
+                "{query}"
+            );
+        }
+        let (status, _) = get_json(router, "/v1/findings?severity=urgent").await;
+        assert!(status.is_client_error());
+    }
+
+    /// A caller may not act on another tenant by naming it in the body.
+    #[tokio::test]
+    async fn body_tenant_must_be_the_callers_unless_operator() {
+        let body = serde_json::json!({
+            "tenant_id": uuid::Uuid::new_v4().to_string(),
+            "engagement_id": uuid::Uuid::new_v4().to_string(),
+            "technique_ids": ["t1"],
+            "interval_secs": 60,
+        });
+        for (perms, refused) in [
+            (&["autonomy:run"][..], true),
+            (&["autonomy:run", "admin:tenants"][..], false),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/autonomy/validation/schedules")
+                .header("authorization", "Bearer x")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let res = build_router(make_state_with_perms(perms))
+                .oneshot(req)
+                .await
+                .unwrap();
+            assert_eq!(res.status() == StatusCode::FORBIDDEN, refused, "{perms:?}");
+        }
+    }
+
+    /// Managing roles does not let an operator hand out administrative
+    /// authority they do not hold themselves.
+    #[tokio::test]
+    async fn role_editor_cannot_grant_admin_rights_they_lack() {
+        for (perms, granted, refused) in [
+            (&["admin:roles"][..], "finding:read", false),
+            (&["admin:roles"][..], "admin:users", true),
+            (&["admin:roles"][..], "*:*", true),
+            (&["admin:roles"][..], "engagement:approve", true),
+            (
+                &["admin:roles", "engagement:approve"][..],
+                "engagement:approve",
+                false,
+            ),
+            (&["*:*"][..], "admin:users", false),
+        ] {
+            let body = serde_json::json!({
+                "name": "helper",
+                "description": "test role",
+                "permissions": [granted],
+            });
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/admin/roles")
+                .header("authorization", "Bearer x")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let res = build_router(make_state_with_perms(perms))
+                .oneshot(req)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status() == StatusCode::FORBIDDEN,
+                refused,
+                "{perms:?} granting {granted}: {}",
+                res.status()
+            );
+        }
     }
 
     #[tokio::test]

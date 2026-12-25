@@ -69,10 +69,11 @@ pub struct RecordApprovalRequest {
     /// MITRE ATT&CK technique id the approval targets.
     #[validate(length(min = 1, max = 64))]
     pub technique_id: String,
-    /// Approver's email — used as the distinct-count key in the two-person
-    /// rule. Normalised lowercase by the adapter.
+    /// Optional cross-check. The approver is always the authenticated
+    /// caller; when this is present it must be the caller's own email.
     #[validate(email)]
-    pub approver_email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_email: Option<String>,
     /// Free-form rationale recorded for the audit log.
     #[validate(length(min = 1, max = 1024))]
     pub reason: String,
@@ -327,7 +328,7 @@ mod tests {
         let ok = RecordApprovalRequest {
             engagement_id: valid_uuid(),
             technique_id: "T1003".into(),
-            approver_email: "alice@example.com".into(),
+            approver_email: Some("alice@example.com".into()),
             reason: "Reviewed in change-board".into(),
         };
         assert!(ok.validate().is_ok());
@@ -336,7 +337,7 @@ mod tests {
         let bad_uuid = RecordApprovalRequest {
             engagement_id: "not-a-uuid".into(),
             technique_id: "T1003".into(),
-            approver_email: "alice@example.com".into(),
+            approver_email: Some("alice@example.com".into()),
             reason: "ok".into(),
         };
         assert!(bad_uuid.validate().is_err());
@@ -345,7 +346,7 @@ mod tests {
         let bad_tech = RecordApprovalRequest {
             engagement_id: valid_uuid(),
             technique_id: String::new(),
-            approver_email: "alice@example.com".into(),
+            approver_email: Some("alice@example.com".into()),
             reason: "ok".into(),
         };
         assert!(bad_tech.validate().is_err());
@@ -354,7 +355,7 @@ mod tests {
         let bad_email = RecordApprovalRequest {
             engagement_id: valid_uuid(),
             technique_id: "T1003".into(),
-            approver_email: "not-an-email".into(),
+            approver_email: Some("not-an-email".into()),
             reason: "ok".into(),
         };
         assert!(bad_email.validate().is_err());
@@ -363,7 +364,7 @@ mod tests {
         let bad_reason = RecordApprovalRequest {
             engagement_id: valid_uuid(),
             technique_id: "T1003".into(),
-            approver_email: "alice@example.com".into(),
+            approver_email: Some("alice@example.com".into()),
             reason: String::new(),
         };
         assert!(bad_reason.validate().is_err());

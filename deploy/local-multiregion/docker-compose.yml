@@ -223,6 +223,8 @@ services:
       # scan_flow.js uses an external httpbin by default; point it at the
       # local mock so the smoke runs in airgapped environments too.
       SX_SCAN_TARGET: "http://nginx_lb:8090/healthz"
+      # Active engagement covering SX_SCAN_TARGET; the scan flow needs one.
+      SX_ENGAGEMENT_ID: "${SX_ENGAGEMENT_ID:-}"
       K6_VUS: "1"
       K6_DURATION: "10s"
     volumes:

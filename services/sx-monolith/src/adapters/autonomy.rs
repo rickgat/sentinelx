@@ -34,11 +34,12 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
 use sx_api::port::{
     AutonomyEngineId, Phase3PortError, ProposePrInput, ProposePrOutcome, ProposePrPort,
     ScheduleValidationInput, ScheduleValidationPort, SubmitThreatInput, SubmitThreatObservation,
@@ -51,14 +52,18 @@ use sx_autonomy::prelude::{
     TenantConsent, ThreatNetworkClient, ThreatObservation, ValidationReport, ValidationReportSink,
 };
 use sx_bas::controller::run_simulation::RunSimulationUseCase;
+use sx_bas::model::mode::AttackMode;
 use sx_config::GithubConfig;
-use sx_core::value_object::ids::{CveId, EngagementId, TenantId};
+use sx_core::value_object::ids::{CveId, TenantId};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 use url::Url;
 use uuid::Uuid;
+
+use super::bas::EngagementGuard;
+use super::doc_store::{DocStore, Docs};
 
 /// Placeholder threat-network endpoint used when the runtime configuration
 /// does not carry an explicit override.
@@ -93,21 +98,21 @@ pub(crate) struct AutonomyBundle {
 // Shared shims for the validation engine
 // ---------------------------------------------------------------------------
 
-/// In-memory report sink.
-#[derive(Debug, Default)]
-struct InMemoryValidationReportSink {
-    reports: Mutex<Vec<ValidationReport>>,
-}
+/// Validation reports: the newest 1000 per tenant.
+#[derive(Debug)]
+struct DocValidationReportSink(Docs<ValidationReport>);
 
 #[async_trait]
-impl ValidationReportSink for InMemoryValidationReportSink {
+impl ValidationReportSink for DocValidationReportSink {
     async fn append(&self, report: ValidationReport) -> Result<(), AutonomyError> {
-        let mut guard = self
-            .reports
-            .lock()
-            .map_err(|e| AutonomyError::internal(format!("sink poisoned: {e}")))?;
-        guard.push(report);
-        Ok(())
+        self.0
+            .put(
+                &report.tenant_id.to_string(),
+                &Uuid::now_v7().to_string(),
+                &report,
+            )
+            .await
+            .map_err(|e| AutonomyError::SinkError(e.to_string()))
     }
 }
 
@@ -232,24 +237,85 @@ fn parse_observation(o: SubmitThreatObservation) -> Result<ThreatObservation, Ph
 // Schedule-validation adapter
 // ---------------------------------------------------------------------------
 
-/// Adapter exposing [`ContinuousValidationEngine`] as a
-/// [`ScheduleValidationPort`].
-///
-/// Owns a map of `engine_id -> EngineHandle` behind a `tokio::Mutex` so
-/// the schedule + cancel handlers can run concurrently without poisoning
-/// a `std::sync::Mutex` across an `.await` point.
+/// A scheduled engine as stored, so it can be started again after a restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredEngine {
+    id: String,
+    engagement_id: String,
+    interval_secs: u64,
+    technique_ids: Vec<String>,
+}
+
+/// Continuous-validation schedules. The rows are the source of truth; the
+/// handles are the engines this process is running for them.
 struct ScheduleValidationAdapter {
     simulator: Arc<dyn SimulationPort>,
     sink: Arc<dyn ValidationReportSink>,
-    handles: Arc<AsyncMutex<HashMap<String, EngineHandle>>>,
+    guard: Arc<EngagementGuard>,
+    engines: Docs<StoredEngine>,
+    handles: AsyncMutex<HashMap<String, EngineHandle>>,
 }
 
 impl ScheduleValidationAdapter {
-    fn new(simulator: Arc<dyn SimulationPort>, sink: Arc<dyn ValidationReportSink>) -> Self {
+    fn new(
+        simulator: Arc<dyn SimulationPort>,
+        sink: Arc<dyn ValidationReportSink>,
+        guard: Arc<EngagementGuard>,
+        docs: Arc<dyn DocStore>,
+    ) -> Self {
         Self {
             simulator,
             sink,
-            handles: Arc::new(AsyncMutex::new(HashMap::new())),
+            guard,
+            engines: Docs::new(docs, "validation_engine", 100),
+            handles: AsyncMutex::new(HashMap::new()),
+        }
+    }
+
+    /// Check the engagement still belongs to `tenant` and start the engine.
+    async fn start(&self, tenant: &str, e: &StoredEngine) -> Result<EngineHandle, Phase3PortError> {
+        let (tenant_id, engagement_id) = self
+            .guard
+            .authorize(tenant, &e.engagement_id, AttackMode::Theoretical)
+            .await?;
+        let schedule =
+            Schedule::from_interval(Duration::from_secs(e.interval_secs)).map_err(map_autonomy)?;
+        ContinuousValidationEngine::new(
+            schedule,
+            e.technique_ids.clone(),
+            Arc::clone(&self.simulator),
+            Arc::clone(&self.sink),
+        )
+        .map_err(map_autonomy)?
+        .execute(tenant_id, engagement_id)
+        .await
+        .map_err(map_autonomy)
+    }
+
+    /// Start every stored engine. One that cannot start is reported and
+    /// skipped; it must not keep the others, or the service, from starting.
+    async fn resume(&self) {
+        let tenants = match self.engines.tenants().await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!(error = %e, "could not read continuous-validation schedules");
+                return;
+            }
+        };
+        for tenant in tenants {
+            let rows = self.engines.all(&tenant).await.unwrap_or_else(|e| {
+                warn!(tenant_id = %tenant, error = %e, "could not read continuous-validation schedules");
+                Vec::new()
+            });
+            for row in rows {
+                match self.start(&tenant, &row).await {
+                    Ok(handle) => {
+                        info!(engine_id = %row.id, "continuous-validation engine resumed");
+                        self.handles.lock().await.insert(row.id, handle);
+                    }
+                    Err(e) => warn!(engine_id = %row.id, error = %e, "engine not resumed"),
+                }
+            }
         }
     }
 }
@@ -260,50 +326,33 @@ impl ScheduleValidationPort for ScheduleValidationAdapter {
         &self,
         req: ScheduleValidationInput,
     ) -> Result<AutonomyEngineId, Phase3PortError> {
-        let tenant_id = TenantId::from_str(&req.tenant_id)
-            .map_err(|e| Phase3PortError::Invalid(format!("tenant_id: {e}")))?;
-        let engagement_id = EngagementId::from_str(&req.engagement_id)
-            .map_err(|e| Phase3PortError::Invalid(format!("engagement_id: {e}")))?;
-        let schedule = Schedule::from_interval(Duration::from_secs(req.interval_secs))
-            .map_err(map_autonomy)?;
-        let engine = ContinuousValidationEngine::new(
-            schedule,
-            req.technique_ids,
-            Arc::clone(&self.simulator),
-            Arc::clone(&self.sink),
-        )
-        .map_err(map_autonomy)?;
-        let handle = engine
-            .execute(tenant_id, engagement_id)
-            .await
-            .map_err(map_autonomy)?;
-
-        let id = Uuid::now_v7().to_string();
-        {
-            let mut guard = self.handles.lock().await;
-            guard.insert(id.clone(), handle);
+        let row = StoredEngine {
+            id: Uuid::now_v7().to_string(),
+            engagement_id: req.engagement_id,
+            interval_secs: req.interval_secs,
+            technique_ids: req.technique_ids,
+        };
+        let handle = self.start(&req.tenant_id, &row).await?;
+        if let Err(e) = self.engines.put(&req.tenant_id, &row.id, &row).await {
+            // Not recorded, so nobody could cancel it: do not leave it running.
+            handle.shutdown().await.map_err(map_autonomy)?;
+            return Err(e.into());
         }
-        info!(engine_id = %id, "continuous-validation engine scheduled");
-        Ok(AutonomyEngineId(id))
+        self.handles.lock().await.insert(row.id.clone(), handle);
+        info!(engine_id = %row.id, "continuous-validation engine scheduled");
+        Ok(AutonomyEngineId(row.id))
     }
 
-    async fn cancel(&self, id: &AutonomyEngineId) -> Result<(), Phase3PortError> {
-        let removed = {
-            let mut guard = self.handles.lock().await;
-            guard.remove(&id.0)
-        };
-        #[allow(clippy::single_match_else)]
-        match removed {
-            Some(handle) => {
-                handle.shutdown().await.map_err(map_autonomy)?;
-                info!(engine_id = %id, "continuous-validation engine cancelled");
-                Ok(())
-            }
-            None => {
-                warn!(engine_id = %id, "cancel: unknown engine id");
-                Err(Phase3PortError::NotFound)
-            }
+    async fn cancel(&self, tenant_id: &str, id: &AutonomyEngineId) -> Result<(), Phase3PortError> {
+        if !self.engines.delete(tenant_id, &id.0).await? {
+            return Err(Phase3PortError::NotFound);
         }
+        let handle = self.handles.lock().await.remove(&id.0);
+        if let Some(handle) = handle {
+            handle.shutdown().await.map_err(map_autonomy)?;
+        }
+        info!(engine_id = %id, "continuous-validation engine cancelled");
+        Ok(())
     }
 }
 
@@ -362,11 +411,13 @@ fn map_autonomy(err: AutonomyError) -> Phase3PortError {
 /// If a future `cfg.autonomy.threat_network_endpoint` field lands, replace
 /// the [`DEFAULT_THREAT_NETWORK_ENDPOINT`] constant call below with the
 /// configured URL.
-pub(crate) fn build(
+pub(crate) async fn build(
     http: reqwest::Client,
     pepper: SecretString,
     bas_run_use_case: Arc<RunSimulationUseCase>,
     github_cfg: &GithubConfig,
+    guard: Arc<EngagementGuard>,
+    docs: Arc<dyn DocStore>,
 ) -> anyhow::Result<AutonomyBundle> {
     // --- PR generator ----------------------------------------------------
     // Honour `github.enabled`: when set, wire the real octocrab-backed
@@ -412,10 +463,14 @@ pub(crate) fn build(
     let simulator: Arc<dyn SimulationPort> = Arc::new(
         super::bas_simulator::BasSimulationAdapter::new(bas_run_use_case),
     );
-    let sink: Arc<dyn ValidationReportSink> = Arc::new(InMemoryValidationReportSink::default());
-    let schedule_validation: Arc<dyn ScheduleValidationPort> = Arc::new(
-        ScheduleValidationAdapter::new(Arc::clone(&simulator), Arc::clone(&sink)),
-    );
+    let sink: Arc<dyn ValidationReportSink> = Arc::new(DocValidationReportSink(Docs::new(
+        Arc::clone(&docs),
+        "validation_report",
+        1_000,
+    )));
+    let schedules = Arc::new(ScheduleValidationAdapter::new(simulator, sink, guard, docs));
+    schedules.resume().await;
+    let schedule_validation: Arc<dyn ScheduleValidationPort> = schedules;
 
     let engine_techniques = vec![
         "theoretical_reachability_v1".to_owned(),
@@ -426,7 +481,6 @@ pub(crate) fn build(
         target = "adapters.autonomy.built",
         endpoint = DEFAULT_THREAT_NETWORK_ENDPOINT,
         simulator = "bas_run_simulation",
-        sink = "in-memory",
         "autonomy bundle constructed",
     );
 
@@ -479,6 +533,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
     use sx_autonomy::prelude::{PrOutcome, SimulationOutcomeKind, SimulationPortOutcome};
+    use sx_core::value_object::ids::EngagementId;
     use uuid::Uuid;
 
     /// In-test stub simulator. The `schedule_validation_adapter_*` test
@@ -574,24 +629,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schedule_validation_adapter_round_trip_schedule_then_cancel() {
-        let simulator: Arc<dyn SimulationPort> = Arc::new(TestStubSimulator);
-        let sink: Arc<dyn ValidationReportSink> = Arc::new(InMemoryValidationReportSink::default());
-        let adapter = ScheduleValidationAdapter::new(simulator, sink);
+    async fn schedules_survive_a_restart_and_belong_to_their_tenant() {
+        use crate::adapters::doc_store::MemoryDocStore;
 
-        let req = ScheduleValidationInput {
-            tenant_id: Uuid::now_v7().to_string(),
-            engagement_id: Uuid::now_v7().to_string(),
+        let (repo, tenant, engagement) = crate::adapters::bas::test_engagement();
+        let docs: Arc<dyn DocStore> = Arc::new(MemoryDocStore::default());
+        let adapter = || {
+            ScheduleValidationAdapter::new(
+                Arc::new(TestStubSimulator),
+                Arc::new(DocValidationReportSink(Docs::new(
+                    Arc::clone(&docs),
+                    "validation_report",
+                    10,
+                ))),
+                Arc::new(EngagementGuard::new(Arc::clone(&repo))),
+                Arc::clone(&docs),
+            )
+        };
+        let input = |tenant: &str| ScheduleValidationInput {
+            tenant_id: tenant.to_owned(),
+            engagement_id: engagement.clone(),
             interval_secs: 60,
             technique_ids: vec!["t1".to_owned()],
         };
-        let id = adapter.schedule(req).await.expect("schedule");
+        let stranger = Uuid::now_v7().to_string();
+        let first = adapter();
+        assert!(matches!(
+            first.schedule(input(&stranger)).await.unwrap_err(),
+            Phase3PortError::NotFound
+        ));
+        let id = first.schedule(input(&tenant)).await.expect("schedule");
 
-        // First cancel succeeds.
-        adapter.cancel(&id).await.expect("first cancel");
-        // Second cancel of the same id reports NotFound.
-        let err = adapter.cancel(&id).await.unwrap_err();
-        assert!(matches!(err, Phase3PortError::NotFound));
+        let second = adapter();
+        second.resume().await;
+        assert_eq!(second.handles.lock().await.len(), 1);
+        assert!(second.cancel(&stranger, &id).await.is_err());
+        second.cancel(&tenant, &id).await.expect("cancel");
+        assert!(matches!(
+            second.cancel(&tenant, &id).await.unwrap_err(),
+            Phase3PortError::NotFound
+        ));
+        let third = adapter();
+        third.resume().await;
+        assert!(third.handles.lock().await.is_empty());
     }
 
     #[test]

@@ -1,37 +1,11 @@
-//! `ApprovalPort` implementations.
+//! [`ApprovalPort`]: the BAS two-person-rule ledger.
 //!
-//! Two flavours coexist:
-//!
-//! - [`InMemoryApprovalStore`] — process-local `Mutex<Vec<_>>` used by the
-//!   monolith when `database.enabled = false`. Idempotency is enforced in
-//!   Rust on the `(engagement_id, technique_id, approver_email)` tuple.
-//! - [`PgApprovalAdapter`] — wraps `sx_storage::PgApprovalRepository` so
-//!   the live `bas_approvals` table backs the port when
-//!   `database.enabled = true`. Tenant isolation is enforced via Postgres
-//!   Row-Level Security; idempotency is enforced at the database level via
-//!   the `UNIQUE (engagement_id, technique_id, approver_email)` constraint.
-//!
-//! ## Shape bridge
-//!
-//! The [`sx_api::port::ApprovalPort`] trait does not carry a `tenant_id`
-//! parameter — the controller calls `record(req)` / `list(engagement_id)`
-//! with no out-of-band tenant context. The storage repository, by
-//! contrast, requires a [`sx_storage::domain::value_object::TenantId`] on
-//! every call (the RLS policy keys off `app.current_tenant_id`).
-//!
-//! [`PgApprovalAdapter`] therefore performs an `engagement_id → tenant_id`
-//! resolution on each port call by invoking the
-//! `sx_resolve_engagement_tenant(UUID)` SQL function (shipped in
-//! migration `20260101000013_create_sx_resolve_engagement_tenant.sql`).
-//! That function is declared `SECURITY DEFINER` with a pinned
-//! `search_path`, so it executes with the privileges of its owner (the
-//! migration runner, which owns `engagements`); the caller's session
-//! keeps RLS enforced for everything else and no longer needs
-//! `BYPASSRLS` / `row_security = off` to read the single owning
-//! `tenant_id`. The function returns only the `tenant_id` UUID, so the
-//! definer-bypass cannot leak any other column through the port surface.
-//!
-//! ## Error mapping
+//! The approver recorded is the authenticated caller. [`ApprovalAdapter`]
+//! looks the caller up in the user store and checks that the engagement
+//! belongs to their tenant; the request body has no say in either. The rows
+//! live in a [`ApprovalRepository`]: the `bas_approvals` table when the
+//! database is enabled, [`InMemoryApprovalStore`] otherwise. Both refuse a
+//! second approval by the same person for the same `(engagement, technique)`.
 //!
 //! `sx_storage::DomainError` → `sx_api::port::Phase3PortError`:
 //!
@@ -45,233 +19,200 @@
 //! | `InvalidStateTransition`   | `Invalid(_)`                                         |
 //! | `Repository(_)`            | `Dependency(_)`                                      |
 
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use sqlx::{PgPool, Row};
-use sx_api::port::{ApprovalPort, Phase3PortError};
+use sx_api::port::{ApprovalActor, ApprovalPort, Phase3PortError};
 use sx_api::view::bas_view::{ApprovalView, RecordApprovalRequest};
+use sx_engagement::port::EngagementRepository;
+use sx_iam::port::UserRepository;
 use sx_storage::domain::error::DomainError;
 use sx_storage::domain::value_object::{EngagementId, TenantId};
-use sx_storage::repository::{ApprovalRepository, ApprovalRow, NewApproval, PgApprovalRepository};
+use sx_storage::repository::{ApprovalRepository, ApprovalRow, NewApproval};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+use crate::adapters::iam::MonolithUserRepo;
 
 /// Canonical marker the controller looks for when translating a duplicate
 /// approval into the HTTP `409 Conflict` envelope.
 const DUPLICATE_APPROVER_MARKER: &str = "approver already recorded";
 
-/// Process-local approval store.
+/// Process-local approval store for developer mode.
 #[derive(Debug, Default)]
 pub(crate) struct InMemoryApprovalStore {
-    rows: Mutex<Vec<ApprovalView>>,
+    rows: Mutex<Vec<ApprovalRow>>,
 }
 
 impl InMemoryApprovalStore {
-    /// Construct an empty store.
-    pub(crate) fn new() -> Self {
-        Self::default()
+    fn lock(&self) -> Result<MutexGuard<'_, Vec<ApprovalRow>>, DomainError> {
+        self.rows
+            .lock()
+            .map_err(|_| DomainError::Repository("approvals lock poisoned".to_owned()))
     }
-}
-
-fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| String::from("1970-01-01T00:00:00Z"))
-}
-
-fn normalise_email(email: &str) -> String {
-    email.trim().to_ascii_lowercase()
 }
 
 #[async_trait]
-impl ApprovalPort for InMemoryApprovalStore {
-    async fn record(&self, req: RecordApprovalRequest) -> Result<ApprovalView, Phase3PortError> {
-        let mut guard = self
-            .rows
-            .lock()
-            .map_err(|_| Phase3PortError::Internal("approvals lock poisoned".to_owned()))?;
-        let approver = normalise_email(&req.approver_email);
-
-        // Idempotency: refuse to insert a row that matches an existing
-        // (engagement, technique, approver) triple. The controller maps
-        // this marker into a 409 Conflict response.
-        if guard.iter().any(|row| {
-            row.engagement_id == req.engagement_id
-                && row.technique_id == req.technique_id
-                && row.approver_email == approver
+impl ApprovalRepository for InMemoryApprovalStore {
+    async fn record(&self, row: NewApproval) -> Result<ApprovalRow, DomainError> {
+        let approver_email = row.approver_email.trim().to_ascii_lowercase();
+        let mut guard = self.lock()?;
+        if guard.iter().any(|r| {
+            r.engagement_id == row.engagement_id
+                && r.technique_id == row.technique_id
+                && r.approver_email == approver_email
         }) {
-            return Err(Phase3PortError::Invalid(
-                DUPLICATE_APPROVER_MARKER.to_owned(),
-            ));
+            return Err(DomainError::Conflict("duplicate approval".to_owned()));
         }
-
-        let view = ApprovalView {
-            engagement_id: req.engagement_id,
-            technique_id: req.technique_id,
-            approver_email: approver,
-            reason: req.reason,
-            recorded_at: now_rfc3339(),
+        let stored = ApprovalRow {
+            id: Uuid::now_v7(),
+            tenant_id: row.tenant_id,
+            engagement_id: row.engagement_id,
+            technique_id: row.technique_id,
+            approver_email,
+            reason: row.reason,
+            recorded_at: OffsetDateTime::now_utc(),
         };
-        guard.push(view.clone());
-        Ok(view)
+        guard.push(stored.clone());
+        Ok(stored)
     }
 
-    async fn list(&self, engagement_id: &str) -> Result<Vec<ApprovalView>, Phase3PortError> {
-        let guard = self
-            .rows
-            .lock()
-            .map_err(|_| Phase3PortError::Internal("approvals lock poisoned".to_owned()))?;
-        Ok(guard
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        engagement_id: Option<EngagementId>,
+    ) -> Result<Vec<ApprovalRow>, DomainError> {
+        Ok(self
+            .lock()?
             .iter()
-            .filter(|row| row.engagement_id == engagement_id)
+            .filter(|r| r.tenant_id == tenant_id)
+            .filter(|r| engagement_id.is_none_or(|e| r.engagement_id == e))
             .cloned()
             .collect())
     }
 
     async fn count_distinct_approvers(
         &self,
-        engagement_id: &str,
+        tenant_id: TenantId,
+        engagement_id: EngagementId,
         technique_id: &str,
-    ) -> Result<u32, Phase3PortError> {
-        let guard = self
-            .rows
-            .lock()
-            .map_err(|_| Phase3PortError::Internal("approvals lock poisoned".to_owned()))?;
-        let mut seen: Vec<&str> = Vec::new();
-        for row in guard.iter() {
-            if row.engagement_id == engagement_id
-                && row.technique_id == technique_id
-                && !seen.contains(&row.approver_email.as_str())
-            {
-                seen.push(row.approver_email.as_str());
-            }
-        }
-        u32::try_from(seen.len())
-            .map_err(|_| Phase3PortError::Internal("distinct approver count overflow".to_owned()))
+    ) -> Result<u32, DomainError> {
+        let guard = self.lock()?;
+        let distinct: HashSet<&str> = guard
+            .iter()
+            .filter(|r| {
+                r.tenant_id == tenant_id
+                    && r.engagement_id == engagement_id
+                    && r.technique_id == technique_id
+            })
+            .map(|r| r.approver_email.as_str())
+            .collect();
+        u32::try_from(distinct.len())
+            .map_err(|_| DomainError::Repository("distinct approver count overflow".to_owned()))
     }
 }
 
-// ---------------------------------------------------------------------------
-// Postgres-backed adapter
-// ---------------------------------------------------------------------------
-
-/// Adapter implementing [`ApprovalPort`] on top of `PgApprovalRepository`.
-///
-/// Bridges the shape mismatch between the `tenant_id`-less HTTP port and
-/// the tenant-scoped storage repository (see the module-level docs).
-pub(crate) struct PgApprovalAdapter {
-    /// The wrapped storage repository (composes the actual SQL).
-    repo: PgApprovalRepository,
-    /// Direct pool handle, kept so the `engagement_id → tenant_id`
-    /// resolver can issue its own (RLS-bypassing) transaction without
-    /// going through the repository.
-    pool: PgPool,
-    /// Per-statement timeout, mirrored on every transaction the adapter
-    /// opens itself (the resolver and the wrapping logic).
-    stmt_timeout_ms: u64,
+/// [`ApprovalPort`] over any [`ApprovalRepository`].
+pub(crate) struct ApprovalAdapter {
+    store: Arc<dyn ApprovalRepository>,
+    users: Arc<MonolithUserRepo>,
+    engagements: Arc<dyn EngagementRepository>,
 }
 
-impl std::fmt::Debug for PgApprovalAdapter {
+impl std::fmt::Debug for ApprovalAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PgApprovalAdapter")
-            .field("stmt_timeout_ms", &self.stmt_timeout_ms)
-            .finish_non_exhaustive()
+        f.debug_struct("ApprovalAdapter").finish_non_exhaustive()
     }
 }
 
-impl PgApprovalAdapter {
-    /// Wrap a fresh pool. The constructor does not touch the network so it
-    /// is safe to call at boot from a `pub(crate)` factory.
-    pub(crate) fn new(pool: PgPool, stmt_timeout_ms: u64) -> Self {
-        let repo = PgApprovalRepository::new(pool.clone(), stmt_timeout_ms);
+impl ApprovalAdapter {
+    pub(crate) fn new(
+        store: Arc<dyn ApprovalRepository>,
+        users: Arc<MonolithUserRepo>,
+        engagements: Arc<dyn EngagementRepository>,
+    ) -> Self {
         Self {
-            repo,
-            pool,
-            stmt_timeout_ms,
+            store,
+            users,
+            engagements,
         }
     }
 
-    /// Resolve the tenant that owns `engagement_id` by invoking the
-    /// `sx_resolve_engagement_tenant(UUID)` SQL function. The function
-    /// is declared `SECURITY DEFINER` with a pinned `search_path`, so
-    /// it executes with the privileges of its owner; the caller's
-    /// session keeps RLS enforced, and the function exposes only the
-    /// single `tenant_id` UUID, so the definer-bypass cannot leak any
-    /// other column through the port surface.
-    async fn resolve_tenant(&self, engagement_id: Uuid) -> Result<TenantId, Phase3PortError> {
-        let mut tx = self
-            .pool
-            .begin()
+    /// The approver's email, taken from their account.
+    async fn approver(
+        &self,
+        tenant: Uuid,
+        actor: &ApprovalActor,
+    ) -> Result<String, Phase3PortError> {
+        let refused = || Phase3PortError::Forbidden("approver is not an active user".to_owned());
+        let user_id = Uuid::parse_str(&actor.user_id).map_err(|_| refused())?;
+        self.users
+            .find_by_id_with_tenant(
+                sx_iam::domain::TenantId::from_uuid(tenant),
+                sx_iam::domain::UserId::from_uuid(user_id),
+            )
             .await
-            .map_err(|e| Phase3PortError::Dependency(format!("approvals: pool: {e}")))?;
-
-        let bounded = self.stmt_timeout_ms.min(u64::from(u32::MAX));
-        let stmt = format!("SET LOCAL statement_timeout = {bounded}");
-        sqlx::query(&stmt)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Phase3PortError::Dependency(format!("approvals: timeout set: {e}")))?;
-
-        let row = sqlx::query("SELECT sx_resolve_engagement_tenant($1) AS tenant_id")
-            .bind(engagement_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| {
-                Phase3PortError::Dependency(format!("approvals: engagement lookup: {e}"))
-            })?;
-
-        tx.commit()
-            .await
-            .map_err(|e| Phase3PortError::Dependency(format!("approvals: commit: {e}")))?;
-
-        // The SQL function returns NULL when no engagement row matches,
-        // and `fetch_optional` therefore still returns `Some(row)` — we
-        // surface both shapes (no row, or NULL column) as `NotFound`.
-        let row = row.ok_or(Phase3PortError::NotFound)?;
-        let tenant_uuid: Option<Uuid> = row
-            .try_get("tenant_id")
-            .map_err(|e| Phase3PortError::Dependency(format!("approvals: decode: {e}")))?;
-        let tenant_uuid = tenant_uuid.ok_or(Phase3PortError::NotFound)?;
-        Ok(TenantId::from_uuid(tenant_uuid))
+            .map_err(|e| Phase3PortError::Dependency(format!("approvals: user lookup: {e}")))?
+            .filter(|u| u.is_active)
+            .map(|u| u.email.to_ascii_lowercase())
+            .ok_or_else(refused)
     }
-}
-
-/// Construct the Postgres-backed [`ApprovalPort`] trait object.
-///
-/// `statement_timeout_ms` mirrors the field on
-/// [`sx_config::DatabaseConfig::statement_timeout_ms`] (a `u64`); the
-/// adapter clamps it to `u32::MAX` when issuing `SET LOCAL statement_timeout`.
-pub(crate) fn build_postgres(pool: PgPool, statement_timeout_ms: u64) -> Arc<dyn ApprovalPort> {
-    Arc::new(PgApprovalAdapter::new(pool, statement_timeout_ms))
 }
 
 #[async_trait]
-impl ApprovalPort for PgApprovalAdapter {
-    async fn record(&self, req: RecordApprovalRequest) -> Result<ApprovalView, Phase3PortError> {
-        let engagement_uuid = parse_engagement_id(&req.engagement_id)?;
-        let tenant_id = self.resolve_tenant(engagement_uuid).await?;
-        let new_row = NewApproval {
-            tenant_id,
-            engagement_id: EngagementId::from_uuid(engagement_uuid),
-            technique_id: req.technique_id,
-            approver_email: req.approver_email,
-            reason: req.reason,
-        };
-        match self.repo.record(new_row).await {
-            Ok(row) => Ok(row_to_view(&row)),
-            Err(e) => Err(map_domain_for_record(e)),
+impl ApprovalPort for ApprovalAdapter {
+    async fn record(
+        &self,
+        actor: &ApprovalActor,
+        req: RecordApprovalRequest,
+    ) -> Result<ApprovalView, Phase3PortError> {
+        let tenant = parse_tenant_id(&actor.tenant_id)?;
+        let engagement = parse_engagement_id(&req.engagement_id)?;
+        let approver_email = self.approver(tenant, actor).await?;
+        if let Some(claimed) = &req.approver_email {
+            if !claimed.trim().eq_ignore_ascii_case(&approver_email) {
+                return Err(Phase3PortError::Invalid(
+                    "approver_email must be your own; approvals cannot be given for someone else"
+                        .to_owned(),
+                ));
+            }
         }
+        self.engagements
+            .find_by_id(
+                sx_core::value_object::ids::TenantId::from_uuid(tenant),
+                sx_core::value_object::ids::EngagementId::from_uuid(engagement),
+            )
+            .await
+            .map_err(|e| Phase3PortError::Dependency(format!("approvals: engagement: {e}")))?
+            .ok_or(Phase3PortError::NotFound)?;
+        self.store
+            .record(NewApproval {
+                tenant_id: TenantId::from_uuid(tenant),
+                engagement_id: EngagementId::from_uuid(engagement),
+                technique_id: req.technique_id,
+                approver_email,
+                reason: req.reason,
+            })
+            .await
+            .map(|row| row_to_view(&row))
+            .map_err(map_domain_for_record)
     }
 
-    async fn list(&self, engagement_id: &str) -> Result<Vec<ApprovalView>, Phase3PortError> {
-        let engagement_uuid = parse_engagement_id(engagement_id)?;
-        let tenant_id = self.resolve_tenant(engagement_uuid).await?;
+    async fn list(
+        &self,
+        tenant_id: &str,
+        engagement_id: Option<&str>,
+    ) -> Result<Vec<ApprovalView>, Phase3PortError> {
+        let tenant = TenantId::from_uuid(parse_tenant_id(tenant_id)?);
+        let engagement = engagement_id
+            .map(parse_engagement_id)
+            .transpose()?
+            .map(EngagementId::from_uuid);
         let rows = self
-            .repo
-            .list_by_engagement(tenant_id, EngagementId::from_uuid(engagement_uuid))
+            .store
+            .list(tenant, engagement)
             .await
             .map_err(map_domain)?;
         Ok(rows.iter().map(row_to_view).collect())
@@ -279,15 +220,14 @@ impl ApprovalPort for PgApprovalAdapter {
 
     async fn count_distinct_approvers(
         &self,
+        tenant_id: &str,
         engagement_id: &str,
         technique_id: &str,
     ) -> Result<u32, Phase3PortError> {
-        let engagement_uuid = parse_engagement_id(engagement_id)?;
-        let tenant_id = self.resolve_tenant(engagement_uuid).await?;
-        self.repo
+        self.store
             .count_distinct_approvers(
-                tenant_id,
-                EngagementId::from_uuid(engagement_uuid),
+                TenantId::from_uuid(parse_tenant_id(tenant_id)?),
+                EngagementId::from_uuid(parse_engagement_id(engagement_id)?),
                 technique_id,
             )
             .await
@@ -295,7 +235,11 @@ impl ApprovalPort for PgApprovalAdapter {
     }
 }
 
-/// Parse `engagement_id` as a UUID, mapping a malformed string onto
+fn parse_tenant_id(raw: &str) -> Result<Uuid, Phase3PortError> {
+    Uuid::parse_str(raw).map_err(|e| Phase3PortError::Invalid(format!("tenant_id: {e}")))
+}
+
+/// Parse `engagement_id`, mapping a malformed string onto
 /// [`Phase3PortError::Invalid`].
 fn parse_engagement_id(raw: &str) -> Result<Uuid, Phase3PortError> {
     Uuid::parse_str(raw).map_err(|e| Phase3PortError::Invalid(format!("engagement_id: {e}")))
@@ -344,87 +288,153 @@ fn map_domain_for_record(err: DomainError) -> Phase3PortError {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use sx_engagement::model::{Engagement, ScanIntensity, ScopeTarget, TimeWindow};
 
-    fn req(approver: &str) -> RecordApprovalRequest {
-        RecordApprovalRequest {
-            engagement_id: "11111111-2222-3333-4444-555555555555".into(),
-            technique_id: "T1003".into(),
-            approver_email: approver.into(),
-            reason: "approved".into(),
+    struct Fixture {
+        port: ApprovalAdapter,
+        tenant: Uuid,
+        engagement: String,
+    }
+
+    fn fixture() -> Fixture {
+        let tenant = Uuid::new_v4();
+        let engagement = Uuid::new_v4();
+        let now = OffsetDateTime::now_utc();
+        let engagements = crate::adapters::engagement::InMemoryEngagementRepository::default();
+        engagements.seed_one(
+            Engagement::new_draft(
+                sx_core::value_object::ids::EngagementId::from_uuid(engagement),
+                sx_core::value_object::ids::TenantId::from_uuid(tenant),
+                "BAS",
+                vec![ScopeTarget::Domain("example.com".into())],
+                TimeWindow::new(now, now + time::Duration::hours(2)).unwrap(),
+                ScanIntensity::SafeInteractive,
+                now,
+            )
+            .unwrap(),
+        );
+        Fixture {
+            port: ApprovalAdapter::new(
+                Arc::new(InMemoryApprovalStore::default()),
+                Arc::new(MonolithUserRepo::in_memory()),
+                Arc::new(engagements),
+            ),
+            tenant,
+            engagement: engagement.to_string(),
         }
     }
 
-    // -------------------------------------------------------------------
-    // InMemory regressions (pinned by the existing wiring; included here
-    // so the file's `cargo test` surface still covers them).
-    // -------------------------------------------------------------------
+    impl Fixture {
+        async fn user(&self, email: &str) -> ApprovalActor {
+            let now = OffsetDateTime::now_utc();
+            let user = sx_iam::domain::User {
+                id: sx_iam::domain::UserId::new(),
+                tenant_id: sx_iam::domain::TenantId::from_uuid(self.tenant),
+                email: email.into(),
+                password_hash: "x".into(),
+                is_active: true,
+                roles: vec![],
+                created_at: now,
+                updated_at: now,
+            };
+            self.port.users.create(&user).await.unwrap();
+            ApprovalActor {
+                tenant_id: self.tenant.to_string(),
+                user_id: user.id.to_string(),
+            }
+        }
+
+        fn req(&self, claimed: Option<&str>) -> RecordApprovalRequest {
+            RecordApprovalRequest {
+                engagement_id: self.engagement.clone(),
+                technique_id: "T1003".into(),
+                approver_email: claimed.map(str::to_owned),
+                reason: "approved".into(),
+            }
+        }
+
+        async fn count(&self) -> u32 {
+            self.port
+                .count_distinct_approvers(&self.tenant.to_string(), &self.engagement, "T1003")
+                .await
+                .unwrap()
+        }
+    }
+
+    /// The defect this module exists to prevent: one operator typing two
+    /// invented addresses and clearing the two-person rule alone.
+    #[tokio::test]
+    async fn one_person_cannot_approve_twice_or_for_someone_else() {
+        let f = fixture();
+        let alice = f.user("alice@example.com").await;
+        for forged in ["bob@example.com", "ghost@example.com"] {
+            let err = f
+                .port
+                .record(&alice, f.req(Some(forged)))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Phase3PortError::Invalid(m) if m.contains("your own")));
+        }
+        assert_eq!(f.count().await, 0);
+
+        let view = f
+            .port
+            .record(&alice, f.req(Some("Alice@Example.com")))
+            .await
+            .unwrap();
+        assert_eq!(view.approver_email, "alice@example.com");
+        let err = f.port.record(&alice, f.req(None)).await.unwrap_err();
+        assert!(matches!(err, Phase3PortError::Invalid(m) if m == DUPLICATE_APPROVER_MARKER));
+        assert_eq!(f.count().await, 1);
+    }
 
     #[tokio::test]
-    async fn idempotent_on_duplicate_approver() {
-        let store = InMemoryApprovalStore::new();
-        store.record(req("Alice@Example.com")).await.unwrap();
-        // Same approver (case-insensitive) on the same (engagement,
-        // technique) is rejected with the canonical marker string.
-        let err = store.record(req("alice@example.com")).await.unwrap_err();
+    async fn two_people_satisfy_the_rule_and_rows_are_tenant_scoped() {
+        let f = fixture();
+        for email in ["alice@example.com", "bob@example.com"] {
+            let actor = f.user(email).await;
+            f.port.record(&actor, f.req(None)).await.unwrap();
+        }
+        assert_eq!(f.count().await, 2);
+        let tenant = f.tenant.to_string();
+        assert_eq!(f.port.list(&tenant, None).await.unwrap().len(), 2);
+        assert_eq!(
+            f.port
+                .list(&tenant, Some(&f.engagement))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let other = Uuid::new_v4().to_string();
+        assert!(f.port.list(&other, None).await.unwrap().is_empty());
+        assert_eq!(
+            f.port
+                .count_distinct_approvers(&other, &f.engagement, "T1003")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_engagement_or_approver_is_refused() {
+        let f = fixture();
+        let alice = f.user("alice@example.com").await;
+        let mut req = f.req(None);
+        req.engagement_id = Uuid::new_v4().to_string();
         assert!(matches!(
-            err,
-            Phase3PortError::Invalid(ref m) if m == DUPLICATE_APPROVER_MARKER
+            f.port.record(&alice, req).await.unwrap_err(),
+            Phase3PortError::NotFound
         ));
-    }
-
-    #[tokio::test]
-    async fn count_distinct_returns_two_for_two_approvers() {
-        let store = InMemoryApprovalStore::new();
-        store.record(req("alice@example.com")).await.unwrap();
-        store.record(req("bob@example.com")).await.unwrap();
-        let n = store
-            .count_distinct_approvers("11111111-2222-3333-4444-555555555555", "T1003")
-            .await
-            .unwrap();
-        assert_eq!(n, 2);
-    }
-
-    #[tokio::test]
-    async fn list_filters_by_engagement() {
-        let store = InMemoryApprovalStore::new();
-        store.record(req("alice@example.com")).await.unwrap();
-        let mut other = req("bob@example.com");
-        other.engagement_id = "99999999-9999-9999-9999-999999999999".into();
-        store.record(other).await.unwrap();
-
-        let items = store
-            .list("11111111-2222-3333-4444-555555555555")
-            .await
-            .unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].approver_email, "alice@example.com");
-    }
-
-    // -------------------------------------------------------------------
-    // PgApprovalAdapter / bridge unit tests
-    // -------------------------------------------------------------------
-
-    /// The constructor must NEVER touch the network. `PgPool::connect_lazy`
-    /// returns a pool that defers the actual TCP handshake until the first
-    /// query, which lets us verify the adapter just stores its inputs.
-    ///
-    /// The Tokio context is supplied so the `PgPool::Drop` path — which
-    /// schedules a teardown task — finds a runtime; otherwise the test
-    /// would panic at shutdown unrelated to the SUT.
-    #[tokio::test]
-    async fn pg_adapter_constructor_does_not_connect() {
-        // `connect_lazy` accepts any well-formed URL; it does not validate
-        // it can actually reach the server. Perfect for a constructor
-        // smoke test that runs in offline CI.
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect_lazy("postgres://nobody:nobody@127.0.0.1:1/none")
-            .expect("connect_lazy must not perform I/O");
-        let port = build_postgres(pool, 1_500_u64);
-        // Trait-object pointer: just verify we got an `Arc<dyn ApprovalPort>`
-        // back. We can't call it (no DB); the test is a compile-time + ctor
-        // existence check.
-        let _: Arc<dyn ApprovalPort> = port;
+        let stranger = ApprovalActor {
+            tenant_id: f.tenant.to_string(),
+            user_id: Uuid::new_v4().to_string(),
+        };
+        assert!(matches!(
+            f.port.record(&stranger, f.req(None)).await.unwrap_err(),
+            Phase3PortError::Forbidden(_)
+        ));
     }
 
     /// Pins the `DomainError → Phase3PortError` mapping table documented
@@ -522,28 +532,5 @@ mod tests {
             "recorded_at must be RFC3339, got: {}",
             view.recorded_at,
         );
-    }
-
-    /// In-memory regression: concurrent `record` + `count_distinct` calls
-    /// must not deadlock and must converge on the correct count. Pins the
-    /// existing wiring against accidental re-ordering of the Mutex
-    /// acquisition.
-    #[tokio::test]
-    async fn concurrent_record_and_count_is_consistent() {
-        let store = Arc::new(InMemoryApprovalStore::new());
-        let approvers = ["a@x.com", "b@x.com", "c@x.com", "d@x.com"];
-        let mut handles = Vec::new();
-        for a in approvers {
-            let s = Arc::clone(&store);
-            handles.push(tokio::spawn(async move { s.record(req(a)).await }));
-        }
-        for h in handles {
-            h.await.unwrap().unwrap();
-        }
-        let n = store
-            .count_distinct_approvers("11111111-2222-3333-4444-555555555555", "T1003")
-            .await
-            .unwrap();
-        assert_eq!(n, 4);
     }
 }

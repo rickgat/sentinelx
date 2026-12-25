@@ -26,6 +26,7 @@ use crate::contracts::{ScanIntensity, ScopeTarget};
 use crate::error::DiscoveryError;
 use crate::model::observation::{DnsRecordKind, Observation};
 use crate::model::scan_result::ScanResult;
+use crate::service::rate_limiter::RATE_LIMIT_WAIT;
 use crate::service::scanner::{ScanContext, Scanner, ScannerCapabilities, ScannerId, TargetKind};
 
 /// Stable id used to register / look up this scanner.
@@ -96,6 +97,19 @@ impl DnsResolverScanner {
             cfg,
             resolver: Arc::new(resolver),
         })
+    }
+
+    /// TXT record values published at `name`. Lookup failures yield an empty
+    /// list, so callers using this as proof of control fail closed.
+    pub async fn txt_records(&self, name: &str) -> Vec<String> {
+        self.lookup_txt(name)
+            .await
+            .into_iter()
+            .filter_map(|o| match o {
+                Observation::DnsRecord { value, .. } => Some(value),
+                _ => None,
+            })
+            .collect()
     }
 
     async fn run_queries(&self, name: &str) -> Result<Vec<Observation>, DiscoveryError> {
@@ -237,7 +251,10 @@ impl Scanner for DnsResolverScanner {
             }
         };
 
-        let _permit = ctx.rate_limiter.acquire(&target.canonical_key()).await?;
+        let _permit = ctx
+            .rate_limiter
+            .acquire_within(&target.canonical_key(), RATE_LIMIT_WAIT)
+            .await?;
 
         let started_at = OffsetDateTime::now_utc();
         tracing::info!(scanner_id = %self.id(), target = %domain, "dns scan begin");

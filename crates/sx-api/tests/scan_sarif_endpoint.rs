@@ -126,6 +126,7 @@ impl HttpHeaderScannerPort for FakeScanner {
 
     async fn list(
         &self,
+        _tenant_id: &str,
         _engagement_id: Option<&str>,
         _limit: usize,
     ) -> Result<Vec<ScanRecord>, Phase3PortError> {
@@ -465,6 +466,7 @@ impl HttpHeaderScannerPort for SingleRecordScanner {
 
     async fn list(
         &self,
+        _tenant_id: &str,
         _engagement_id: Option<&str>,
         _limit: usize,
     ) -> Result<Vec<ScanRecord>, Phase3PortError> {

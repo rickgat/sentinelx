@@ -77,3 +77,42 @@ copilot path require a security reviewer's sign-off).
 - Customers in regulated industries get a deterministic story for "what
   data did the model see and what did it produce", because every prompt
   and response is hashed into the audit chain.
+
+## As implemented: copilot chat (2026-12-25)
+
+`POST /v1/copilot/chat` answers from workspace data
+(`services/sx-monolith/src/adapters/copilot_context.rs`):
+
+- **Item 1.** Findings and assets are sent inside `<user_content>`. Angle
+  brackets in record text are replaced, so a scanner result cannot close the
+  tag.
+- **Item 2.** Record text is redacted (email, IP, card numbers, secret
+  values) before it is sent. The user's own question is not, apart from
+  credential values, which are refused.
+- **Item 3.** Chat replies cite workspace records as `[F1]` or `[A1]`.
+  References to records the model was not shown are removed, and CVE ids
+  found neither in the data nor in the conversation are returned in
+  `unverified_cves`. A reply without a citation is allowed, because general
+  questions have no record to cite.
+- **Access.** `copilot:use` alone reveals no records; the caller also needs
+  `finding:read` or `asset:read`.
+
+## Relation to the AI test operator (2026-12-25)
+
+Item 4 (no autonomous execution) still holds for the copilot. The operator
+(`services/sx-monolith/src/adapters/operator`) is a separate component with
+these limits:
+
+- **The model only classifies and advises.** It matches the user's expectations
+  to a fixed list of checks and words advice on the findings. It has no tools and does
+  not choose targets, and a check outside the list is dropped.
+- **A person starts every mission.** Planning touches no target. The plan
+  shows each target and the check behind each expectation, and
+  `POST .../start` needs `pentest:run`.
+- **The same gate.** Every test runs through `PentestPort`, so scope, rules of
+  engagement, intensity ceiling and kill switch apply to each phase. No new
+  test technique was added.
+- **Verdicts come from code.** They are computed from findings. A test that
+  was refused, failed or did not finish gives "not checked", never "met".
+- **Audit.** Plan, start, stop and finish are audit events, and each model
+  call is recorded as hashes like any copilot call.

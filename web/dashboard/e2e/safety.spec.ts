@@ -63,6 +63,19 @@ test.describe("safety page kill-switch", () => {
     await expect(
       page.getByText("Kill switch tripped successfully."),
     ).toBeVisible({ timeout: 5_000 });
+
+    // The state is shown, and one person alone cannot release it.
+    await expect(page.getByText("Tripped — scans are stopped")).toBeVisible();
+    await page.getByLabel("Why it is safe to resume").fill("e2e release");
+    await page.getByRole("button", { name: "Request release" }).click();
+    await expect(
+      page.getByRole("button", { name: "Confirm release" }),
+    ).toBeVisible();
+    await page.getByLabel("Why it is safe to resume").fill("e2e release");
+    await page.getByRole("button", { name: "Confirm release" }).click();
+    await expect(
+      page.getByText("a second person must confirm the release"),
+    ).toBeVisible();
   });
 
   test("rejects an empty reason without round-tripping the backend", async ({

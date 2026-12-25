@@ -113,7 +113,7 @@ pub async fn list(
     let limit = q.limit.unwrap_or(50).clamp(1, 200) as usize;
     let items = state
         .http_header_scanner
-        .list(q.engagement_id.as_deref(), limit)
+        .list(&user.claims.tenant_id, q.engagement_id.as_deref(), limit)
         .await
         .map_err(map_phase3)?;
     Ok(Json(ApiResponse::ok(ListScansResponse { items })))
@@ -124,11 +124,7 @@ fn require_permission(user: &AuthenticatedUser, perm: &str) -> Result<(), ApiErr
     let Ok(required) = Permission::parse(perm) else {
         return Err(ApiError::Internal("invalid permission constant".into()));
     };
-    let allowed = user.claims.permissions.iter().any(|p| {
-        let r = p.resource() == required.resource() || p.resource() == "*";
-        let a = p.action() == required.action() || p.action() == "*";
-        r && a
-    });
+    let allowed = user.claims.permissions.iter().any(|p| p.grants(&required));
     if allowed {
         Ok(())
     } else {

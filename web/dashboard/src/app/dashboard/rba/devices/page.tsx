@@ -47,7 +47,7 @@ export default async function RbaDevicesPage(): Promise<React.JSX.Element> {
   }
 
   const result = await Promise.allSettled([
-    apiGet<ListUsersBody>("/v1/admin/users?limit=500&offset=0", token),
+    apiGet<ListUsersBody>("/v1/admin/users?limit=200&offset=0", token),
   ]);
 
   const users: AdminUserOption[] =

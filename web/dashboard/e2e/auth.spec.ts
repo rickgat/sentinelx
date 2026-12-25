@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { TEST_USER, login, logout } from "./helpers/auth";
+import { TEST_USER, login, logout, openPasswordForm } from "./helpers/auth";
 
 test.describe("authentication", () => {
   test.afterEach(async ({ page }) => {
@@ -8,7 +8,7 @@ test.describe("authentication", () => {
   });
 
   test("credentials login redirects to /dashboard", async ({ page }) => {
-    await page.goto("/login");
+    await openPasswordForm(page);
 
     await expect(
       page.getByRole("heading", { name: "Sign in" }),
@@ -17,7 +17,7 @@ test.describe("authentication", () => {
     await page.getByLabel("Email").fill(TEST_USER.email);
     await page.getByLabel("Password").fill(TEST_USER.password);
     await page
-      .getByRole("button", { name: "Sign in with email + password" })
+      .getByRole("button", { name: /^Sign in with email/ })
       .click();
 
     await page.waitForURL(/\/dashboard(\/|$|\?)/, { timeout: 10_000 });
@@ -32,7 +32,8 @@ test.describe("authentication", () => {
     await page.waitForURL(/\/login(\/|$|\?)/, { timeout: 10_000 });
     expect(new URL(page.url()).pathname).toBe("/login");
 
-    // The login form should be back on screen.
-    await expect(page.getByLabel("Email")).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible({
+      timeout: 5_000,
+    });
   });
 });

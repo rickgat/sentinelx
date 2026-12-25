@@ -60,6 +60,42 @@ impl Permission {
     pub fn action(&self) -> &str {
         &self.action
     }
+
+    /// Whether holding `self` satisfies `required`.
+    ///
+    /// This is the only place permissions are compared. A `*` half of the
+    /// held permission matches anything; a `*` half of the required one is
+    /// matched only by a held `*`.
+    ///
+    /// The API and stored roles have used two spellings for the same grant
+    /// (`finding:read` / `findings:read`), so both sides are reduced to one
+    /// canonical name first.
+    #[must_use]
+    pub fn grants(&self, required: &Self) -> bool {
+        let (held_resource, held_action) = self.canonical();
+        let (resource, action) = required.canonical();
+        (held_resource == "*" || held_resource == resource)
+            && (held_action == "*" || held_action == action)
+    }
+
+    /// Canonical `(resource, action)`: singular resource, current action name.
+    fn canonical(&self) -> (&str, &str) {
+        let resource = match self.resource.as_str() {
+            "findings" => "finding",
+            "engagements" => "engagement",
+            "assets" => "asset",
+            "scans" => "scan",
+            "reports" => "report",
+            other => other,
+        };
+        match (resource, self.action.as_str()) {
+            ("finding", "update") | ("engagement", "create") | ("report", "render") => {
+                (resource, "write")
+            }
+            ("risk", "calculate") => (resource, "read"),
+            (_, action) => (resource, action),
+        }
+    }
 }
 
 fn validate_token(label: &str, t: &str) -> Result<(), DomainError> {
@@ -121,6 +157,41 @@ impl From<Permission> for String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn grants(held: &str, required: &str) -> bool {
+        Permission::parse(held)
+            .unwrap()
+            .grants(&Permission::parse(required).unwrap())
+    }
+
+    #[test]
+    fn grants_matches_either_spelling() {
+        assert!(grants("findings:read", "finding:read"));
+        assert!(grants("finding:read", "findings:read"));
+        assert!(grants("findings:update", "finding:write"));
+        assert!(grants("engagements:create", "engagement:write"));
+        assert!(grants("reports:render", "report:write"));
+        assert!(grants("risk:calculate", "risk:read"));
+        assert!(grants("scans:*", "scan:run"));
+    }
+
+    #[test]
+    fn grants_never_widens_an_action_or_resource() {
+        assert!(!grants("findings:read", "finding:write"));
+        assert!(!grants("engagements:create", "engagement:approve"));
+        assert!(!grants("engagement:write", "engagements:transition"));
+        assert!(!grants("risk:calculate", "risk:tune"));
+        assert!(!grants("asset:read", "finding:read"));
+    }
+
+    #[test]
+    fn grants_wildcards() {
+        assert!(grants("*:*", "safety:trip"));
+        assert!(grants("*:read", "finding:read"));
+        assert!(!grants("*:read", "finding:write"));
+        assert!(!grants("finding:read", "finding:*"));
+        assert!(grants("finding:*", "finding:*"));
+    }
 
     #[test]
     fn parse_round_trip() {

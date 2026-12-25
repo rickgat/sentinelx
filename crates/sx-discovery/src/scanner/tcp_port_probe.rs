@@ -23,6 +23,7 @@ use crate::contracts::{ScanIntensity, ScopeTarget};
 use crate::error::DiscoveryError;
 use crate::model::observation::Observation;
 use crate::model::scan_result::ScanResult;
+use crate::service::rate_limiter::RATE_LIMIT_WAIT;
 use crate::service::scanner::{ScanContext, Scanner, ScannerCapabilities, ScannerId, TargetKind};
 
 /// Stable id used to register / look up this scanner.
@@ -160,7 +161,10 @@ impl Scanner for TcpPortProbeScanner {
 
         let mut observations = Vec::new();
         for &port in &self.cfg.ports {
-            let _permit = ctx.rate_limiter.acquire(&target.canonical_key()).await?;
+            let _permit = ctx
+                .rate_limiter
+                .acquire_within(&target.canonical_key(), RATE_LIMIT_WAIT)
+                .await?;
             let addr = SocketAddr::new(ip, port);
             if let Some(obs) = self.probe_one(addr).await? {
                 observations.push(obs);

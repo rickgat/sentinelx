@@ -6,54 +6,26 @@
 //! to enumerate every tenant is the storage layer; this module provides
 //! the concrete adapter.
 //!
-//! # RLS bypass
+//! # Row-level security
 //!
-//! `audit_log` has Row-Level Security enabled with a `tenant_id =
-//! current_setting('app.current_tenant_id')` policy (see
-//! `migrations/20260101000010_enable_rls.sql`). The anchor publisher is
-//! a **system-level** operator — it has no single "current tenant" and
-//! must observe heads across the entire table. To do so it issues
-//! `SET LOCAL row_security = off` at the start of the read transaction.
-//!
-//! This is safe because:
-//!
-//! - The publisher is composed at the monolith root and only ever
-//!   bound to a privileged operator role at the database layer.
-//! - The read is strictly aggregate (`MAX(seq)` + the matching hash)
-//!   and never returns row payloads to a tenant-scoped caller.
-//! - `SET LOCAL` is scoped to the transaction; concurrent tenant-scoped
-//!   transactions on the same pool keep their own RLS context.
-//!
-//! # SQL
-//!
-//! ```sql
-//! SELECT a1.tenant_id,
-//!        MAX(a1.seq) AS head_seq,
-//!        (SELECT encode(a2.hash, 'hex')
-//!         FROM audit_log a2
-//!         WHERE a2.tenant_id = a1.tenant_id
-//!         ORDER BY a2.seq DESC
-//!         LIMIT 1) AS head_hash
-//! FROM audit_log a1
-//! GROUP BY a1.tenant_id;
-//! ```
-//!
-//! Note the actual column name in `audit_log` is `hash` (BYTEA, 32-byte
-//! SHA-256). It is hex-encoded server-side so the returned `head_hash`
-//! drops straight into [`ChainHead::head_hash`] without further
-//! conversion.
+//! `audit_log` only shows rows of the tenant named by the transaction, and
+//! application roles must not hold `BYPASSRLS` (`docs/RDBMS.md` §12.1). So
+//! the adapter lists the tenants and reads each head in that tenant's own
+//! context.
 
 use async_trait::async_trait;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use sx_audit::anchor::{AnchorError, ChainHead, ChainHeadSource};
 use sx_core::value_object::ids::TenantId;
 
+use crate::domain::value_object::TenantId as ScopeTenantId;
+use crate::tenant_context::TenantContext;
+
 /// Default `statement_timeout` (ms) for the anchor read transaction.
 ///
-/// The read is `O(tenants)` after the `(tenant_id, seq DESC)` index
-/// scan; 10s gives ample margin even with thousands of tenants.
+/// Each tenant is one index lookup on `(tenant_id, seq DESC)`.
 const DEFAULT_STMT_TIMEOUT_MS: u64 = 10_000;
 
 /// `PgChainHeadSource` — enumerates the latest chain head per tenant.
@@ -89,78 +61,41 @@ impl PgChainHeadSource {
     }
 }
 
-/// SQL the adapter issues. Pulled into a constant so it appears once
-/// in the binary and is trivially auditable.
-const LIST_HEADS_SQL: &str = "SELECT a1.tenant_id, \
-            MAX(a1.seq) AS head_seq, \
-            (SELECT encode(a2.hash, 'hex') \
-             FROM audit_log a2 \
-             WHERE a2.tenant_id = a1.tenant_id \
-             ORDER BY a2.seq DESC \
-             LIMIT 1) AS head_hash \
-     FROM audit_log a1 \
-     GROUP BY a1.tenant_id";
+fn source_err(e: impl std::fmt::Display) -> AnchorError {
+    AnchorError::Source(e.to_string())
+}
 
 #[async_trait]
 impl ChainHeadSource for PgChainHeadSource {
     async fn list_chain_heads(&self) -> Result<Vec<ChainHead>, AnchorError> {
-        let mut tx = self
-            .pool
-            .begin()
+        let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tenants ORDER BY id")
+            .fetch_all(&self.pool)
             .await
-            .map_err(|e| AnchorError::Source(e.to_string()))?;
-
-        // Per-transaction `statement_timeout` so a hung read cannot
-        // wedge the publisher loop.
-        sqlx::query(&format!(
-            "SET LOCAL statement_timeout = {}",
-            self.stmt_timeout_ms
-        ))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AnchorError::Source(e.to_string()))?;
-
-        // The publisher runs as a privileged operator role; bypass RLS
-        // so MAX(seq) sees every tenant rather than the single tenant
-        // a `current_tenant_id` GUC would gate to. Scoped to the
-        // transaction by `SET LOCAL`.
-        sqlx::query("SET LOCAL row_security = off")
-            .execute(&mut *tx)
+            .map_err(source_err)?;
+        let mut heads = Vec::with_capacity(tenants.len());
+        for id in tenants {
+            let tenant_id = TenantId::from_uuid(id);
+            let mut tx = self.pool.begin().await.map_err(source_err)?;
+            TenantContext::apply(&mut tx, ScopeTenantId::from_uuid(id), self.stmt_timeout_ms)
+                .await
+                .map_err(source_err)?;
+            let head: Option<(i64, String)> = sqlx::query_as(
+                "SELECT seq, encode(hash, 'hex') FROM audit_log \
+                 WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| AnchorError::Source(e.to_string()))?;
-
-        let rows = sqlx::query(LIST_HEADS_SQL)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| AnchorError::Source(e.to_string()))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| AnchorError::Source(e.to_string()))?;
-
-        let mut heads = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let tenant_id: Uuid = row
-                .try_get("tenant_id")
-                .map_err(|e| AnchorError::Source(e.to_string()))?;
-            let head_seq_i64: i64 = row
-                .try_get("head_seq")
-                .map_err(|e| AnchorError::Source(e.to_string()))?;
-            // `head_seq` is a BIGINT (sequence number) — always >= 1 in
-            // a valid chain. We clamp at zero defensively so a corrupt
-            // row cannot panic the publisher; the publisher itself
-            // skips tenants with `head_seq == 0`.
-            let head_seq = u64::try_from(head_seq_i64).unwrap_or(0);
-            // `encode(hash, 'hex')` returns lowercase hex matching the
-            // format produced by `hex::encode(...)` in `sx-audit`.
-            let head_hash: String = row
-                .try_get("head_hash")
-                .map_err(|e| AnchorError::Source(e.to_string()))?;
-            heads.push(ChainHead {
-                tenant_id: TenantId::from_uuid(tenant_id),
-                head_seq,
-                head_hash,
-            });
+            .map_err(source_err)?;
+            tx.commit().await.map_err(source_err)?;
+            if let Some((seq, head_hash)) = head {
+                heads.push(ChainHead {
+                    tenant_id,
+                    // Sequence numbers start at 1; the publisher skips 0.
+                    head_seq: u64::try_from(seq).unwrap_or(0),
+                    head_hash,
+                });
+            }
         }
         Ok(heads)
     }
@@ -227,16 +162,6 @@ mod tests {
         assert_eq!(with_to.stmt_timeout_ms, 1_000);
     }
 
-    #[test]
-    fn list_heads_sql_is_well_formed() {
-        // Trivial structural guard so a typo in the constant fails the
-        // test rather than only the live-DB integration run.
-        assert!(LIST_HEADS_SQL.contains("FROM audit_log"));
-        assert!(LIST_HEADS_SQL.contains("MAX(a1.seq)"));
-        assert!(LIST_HEADS_SQL.contains("encode(a2.hash, 'hex')"));
-        assert!(LIST_HEADS_SQL.contains("GROUP BY a1.tenant_id"));
-    }
-
     /// Live integration: seed two tenants, three rows total, and assert
     /// the adapter returns one row per tenant with the correct
     /// (max seq, matching hash).
@@ -254,7 +179,7 @@ mod tests {
         // Tenants table FK must be satisfied. Insert minimal rows.
         for t in [t1, t2] {
             sqlx::query(
-                "INSERT INTO tenants (id, name) VALUES ($1, $2) \
+                "INSERT INTO tenants (id, name, slug, tier) VALUES ($1, $2, $2, 'starter') \
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(t.as_uuid())
@@ -275,6 +200,10 @@ mod tests {
             (t1, 2_i64, hash_t1_s2),
             (t2, 1_i64, hash_t2_s1),
         ] {
+            let mut tx = pool.begin().await.expect("begin");
+            TenantContext::apply(&mut tx, ScopeTenantId::from_uuid(*tenant.as_uuid()), 5_000)
+                .await
+                .expect("tenant context");
             sqlx::query(
                 "INSERT INTO audit_log \
                     (tenant_id, seq, actor, action, resource_kind, resource_id, hash) \
@@ -284,9 +213,10 @@ mod tests {
             .bind(tenant.as_uuid())
             .bind(seq)
             .bind(&hash[..])
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .expect("seed audit_log row");
+            tx.commit().await.expect("commit");
         }
 
         let src = PgChainHeadSource::new(pool.clone());
@@ -316,11 +246,16 @@ mod tests {
 
         // Clean up so subsequent reruns are idempotent.
         for t in [t1, t2] {
+            let mut tx = pool.begin().await.expect("begin");
+            TenantContext::apply(&mut tx, ScopeTenantId::from_uuid(*t.as_uuid()), 5_000)
+                .await
+                .expect("tenant context");
             sqlx::query("DELETE FROM audit_log WHERE tenant_id = $1")
                 .bind(t.as_uuid())
-                .execute(&pool)
+                .execute(&mut *tx)
                 .await
                 .expect("cleanup audit_log");
+            tx.commit().await.expect("commit");
             sqlx::query("DELETE FROM tenants WHERE id = $1")
                 .bind(t.as_uuid())
                 .execute(&pool)

@@ -1,10 +1,13 @@
 //! Domain services: vendor sources, sanitiser, LLM client, registry.
 
+pub mod analyst_prompt;
 pub mod cisco;
 pub mod claude_client;
 pub mod explain;
+pub mod grounding;
 pub mod llm_client;
 pub mod msrc;
+pub mod ollama_client;
 pub mod outcomes;
 pub mod redhat;
 pub mod registry;

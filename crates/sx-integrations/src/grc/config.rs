@@ -71,6 +71,10 @@ pub enum ConfigError {
     #[error("secret store error: {0}")]
     Secrets(String),
 
+    /// The settings store failed.
+    #[error("settings store error: {0}")]
+    Store(String),
+
     /// The connection metadata was malformed (e.g. `ServiceNow` row
     /// missing `instance_url`).
     #[error("invalid GRC connection metadata: {0}")]
@@ -123,6 +127,16 @@ impl GrcConnectionConfig {
         }
         if self.tenant_id.trim().is_empty() {
             return Err(ConfigError::Invalid("tenant_id empty".into()));
+        }
+        if self.kind == GrcKind::Drata
+            && self
+                .instance_url
+                .as_ref()
+                .is_none_or(|u| u.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "drata row missing instance_url (the custom connection's records URL)".into(),
+            ));
         }
         if self.kind == GrcKind::ServiceNow {
             let has_url = self

@@ -50,6 +50,9 @@ use sx_collab::copilot_approval::{
 use sx_core::value_object::ids::TenantId;
 use tracing::warn;
 
+use super::doc_store::DocStore;
+use super::durable::DocCopilotApprovals;
+
 /// Stable action code emitted on every state transition. The audit search
 /// surfaces filter on these strings, so they are kept short and snake-case.
 const ACTION_PROPOSED: &str = "copilot_approval_proposed";
@@ -68,12 +71,13 @@ pub(crate) struct CopilotApprovalBundle {
     pub copilot_approval: Arc<dyn CopilotApprovalPort>,
 }
 
-/// Build an in-memory copilot-approval adapter wired to the supplied audit
-/// recorder. Pass `audit_recorder = None` to skip audit-chain integration
-/// (the in-crate per-token history still records every transition).
-#[allow(dead_code)] // composition root wires this in
-pub(crate) fn build(audit_recorder: Option<Arc<RecordAuditEventUseCase>>) -> CopilotApprovalBundle {
-    let svc: Arc<dyn CopilotApprovalService> = Arc::new(InMemoryCopilotApprovalService::new());
+/// Build the copilot-approval adapter. Every transition is appended to the
+/// audit chain through `audit_recorder` when one is given.
+pub(crate) fn build(
+    audit_recorder: Option<Arc<RecordAuditEventUseCase>>,
+    docs: Arc<dyn DocStore>,
+) -> CopilotApprovalBundle {
+    let svc: Arc<dyn CopilotApprovalService> = Arc::new(DocCopilotApprovals::new(docs));
     CopilotApprovalBundle {
         copilot_approval: Arc::new(CopilotApprovalAdapter {
             svc,
@@ -318,7 +322,10 @@ mod tests {
 
     #[tokio::test]
     async fn propose_then_list_then_approve_round_trip() {
-        let bundle = build(None);
+        let bundle = build(
+            None,
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         let token = bundle
             .copilot_approval
             .propose(
@@ -362,7 +369,10 @@ mod tests {
 
     #[tokio::test]
     async fn reject_without_reason_is_unprocessable() {
-        let bundle = build(None);
+        let bundle = build(
+            None,
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         let token = bundle
             .copilot_approval
             .propose(
@@ -387,7 +397,10 @@ mod tests {
 
     #[tokio::test]
     async fn tenant_mismatch_is_forbidden() {
-        let bundle = build(None);
+        let bundle = build(
+            None,
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         let token = bundle
             .copilot_approval
             .propose(
@@ -410,12 +423,15 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, Phase3PortError::Forbidden(_)));
+        assert!(matches!(err, Phase3PortError::NotFound));
     }
 
     #[tokio::test]
     async fn not_found_is_surfaced() {
-        let bundle = build(None);
+        let bundle = build(
+            None,
+            Arc::new(crate::adapters::doc_store::MemoryDocStore::default()),
+        );
         let bogus = ApprovalToken::new_random();
         let err = bundle
             .copilot_approval

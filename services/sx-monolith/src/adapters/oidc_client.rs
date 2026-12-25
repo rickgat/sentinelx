@@ -4,9 +4,9 @@
 //!
 //! Three adapters are exported:
 //!
-//! * [`InMemoryOidcClientTokenAdapter`] — backs `POST /v1/oauth/token`
+//! * [`OidcClientTokenAdapter`] — backs `POST /v1/oauth/token`
 //!   by delegating to [`sx_iam::controller::ClientCredentialsTokenUseCase`].
-//! * [`InMemoryOidcClientRotateAdapter`] — backs the admin
+//! * [`OidcClientRotateAdapter`] — backs the admin
 //!   `POST /v1/admin/oidc/clients/{client_id}/rotate-secret` endpoint
 //!   via [`sx_iam::controller::RotateOidcClientSecretUseCase`].
 //! * [`SigningRegistryJwksAdapter`] — backs `GET /.well-known/jwks.json`
@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use secrecy::ExposeSecret;
-use std::sync::Mutex;
+use serde::{Deserialize, Serialize};
 use sx_api::port::{
     JwksPublishPort, OidcClientPortError, OidcClientRotatePort, OidcClientTokenPort,
 };
@@ -42,98 +42,147 @@ use sx_iam::service::client_assertion::{
 };
 use sx_iam::service::{SigningKeyRegistry, SystemClock};
 use sx_iam::IamError;
+use sx_webhooks::signing::secret_cipher::SecretCipher;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-/// Shared in-memory implementation of [`OidcClientRepository`].
-///
-/// Mirrors the pattern used by the runtime overrides + AAGUID stores —
-/// a `Mutex<Vec<_>>` is fine for the small row count expected here
-/// (low double-digits per tenant at most). Postgres-backed swap is the
-/// natural follow-up.
-#[derive(Default)]
-pub struct InMemoryOidcClientRepo {
-    rows: Mutex<Vec<OidcClient>>,
+use super::doc_store::{DocStore, Docs};
+
+/// A client as stored: secrets are sealed, never plain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredClient {
+    row_id: OidcClientRowId,
+    client_id: ClientId,
+    auth_method: ClientAuthMethod,
+    secret: String,
+    previous_secret: Option<String>,
+    previous_expires_at: Option<OffsetDateTime>,
+    rotated_at: OffsetDateTime,
+    created_at: OffsetDateTime,
 }
 
-impl std::fmt::Debug for InMemoryOidcClientRepo {
+/// Confidential clients in the tenant document store.
+pub(crate) struct DocOidcClientRepo {
+    docs: Docs<StoredClient>,
+    cipher: Arc<dyn SecretCipher>,
+}
+
+impl std::fmt::Debug for DocOidcClientRepo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InMemoryOidcClientRepo")
-            .finish_non_exhaustive()
+        f.debug_struct("DocOidcClientRepo").finish_non_exhaustive()
     }
 }
 
-impl InMemoryOidcClientRepo {
-    /// Fresh empty repo.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+fn repo_err(e: impl std::fmt::Display) -> IamError {
+    IamError::repository(e.to_string())
+}
+
+impl DocOidcClientRepo {
+    fn new(docs: Arc<dyn DocStore>, cipher: Arc<dyn SecretCipher>) -> Self {
+        Self {
+            docs: Docs::new(docs, "oidc_client", 1_000),
+            cipher,
+        }
     }
 
-    /// Test/bootstrap helper — seed a single confidential client.
-    pub fn seed(&self, client: OidcClient) {
-        self.rows
-            .lock()
-            .expect("oidc client repo mutex poisoned")
-            .push(client);
+    async fn save(&self, c: &OidcClient) -> Result<(), IamError> {
+        let tenant = c.tenant_id.to_string();
+        let previous_secret = match &c.previous_secret {
+            Some(s) => Some(self.cipher.seal(&tenant, &s.0).await.map_err(repo_err)?),
+            None => None,
+        };
+        let row = StoredClient {
+            row_id: c.row_id,
+            client_id: c.client_id.clone(),
+            auth_method: c.auth_method,
+            secret: self
+                .cipher
+                .seal(&tenant, &c.secret.0)
+                .await
+                .map_err(repo_err)?,
+            previous_secret,
+            previous_expires_at: c.previous_expires_at,
+            rotated_at: c.rotated_at,
+            created_at: c.created_at,
+        };
+        self.docs
+            .put(&tenant, c.client_id.as_str(), &row)
+            .await
+            .map_err(repo_err)
     }
 
-    /// Resolve which tenant owns the given `client_id`. Returns `None`
-    /// when no row matches. Used by the OAuth2 token endpoint to look
-    /// up tenant scope after parsing the assertion's `sub` claim.
-    ///
-    /// Production Postgres adapter would index `oidc_clients(client_id)`
-    /// to satisfy this in O(log n).
-    #[must_use]
-    pub fn tenant_for_client(&self, client_id: &ClientId) -> Option<TenantId> {
-        let g = self.rows.lock().ok()?;
-        g.iter()
-            .find(|c| c.client_id == *client_id)
-            .map(|c| c.tenant_id)
+    /// The token endpoint is called before any tenant is known.
+    async fn tenant_for_client(&self, client_id: &ClientId) -> Result<Option<TenantId>, IamError> {
+        for tenant in self.docs.tenants().await.map_err(repo_err)? {
+            let row = self.docs.get(&tenant, client_id.as_str()).await;
+            if row.map_err(repo_err)?.is_some() {
+                return uuid::Uuid::parse_str(&tenant)
+                    .map(|t| Some(TenantId::from_uuid(t)))
+                    .map_err(repo_err);
+            }
+        }
+        Ok(None)
     }
 }
 
 #[async_trait]
-impl OidcClientRepository for InMemoryOidcClientRepo {
+impl OidcClientRepository for DocOidcClientRepo {
     async fn find(
         &self,
         tenant_id: TenantId,
         client_id: &ClientId,
     ) -> Result<Option<OidcClient>, IamError> {
-        let g = self
-            .rows
-            .lock()
-            .map_err(|_| IamError::internal("oidc client repo mutex poisoned"))?;
-        Ok(g.iter()
-            .find(|c| c.tenant_id == tenant_id && c.client_id == *client_id)
-            .cloned())
+        let tenant = tenant_id.to_string();
+        let Some(row) = self
+            .docs
+            .get(&tenant, client_id.as_str())
+            .await
+            .map_err(repo_err)?
+        else {
+            return Ok(None);
+        };
+        let previous_secret = match &row.previous_secret {
+            Some(s) => Some(ClientSecret(
+                self.cipher.open(&tenant, s).await.map_err(repo_err)?,
+            )),
+            None => None,
+        };
+        Ok(Some(OidcClient {
+            row_id: row.row_id,
+            tenant_id,
+            client_id: row.client_id,
+            auth_method: row.auth_method,
+            secret: ClientSecret(
+                self.cipher
+                    .open(&tenant, &row.secret)
+                    .await
+                    .map_err(repo_err)?,
+            ),
+            previous_secret,
+            previous_expires_at: row.previous_expires_at,
+            rotated_at: row.rotated_at,
+            created_at: row.created_at,
+        }))
     }
 
     async fn create(&self, client: &OidcClient) -> Result<(), IamError> {
-        let mut g = self
-            .rows
-            .lock()
-            .map_err(|_| IamError::internal("oidc client repo mutex poisoned"))?;
-        if g.iter()
-            .any(|c| c.tenant_id == client.tenant_id && c.client_id == client.client_id)
-        {
+        // The token endpoint finds a client by id alone, so ids are unique
+        // across tenants.
+        if self.tenant_for_client(&client.client_id).await?.is_some() {
             return Err(IamError::conflict("oidc client"));
         }
-        g.push(client.clone());
-        Ok(())
+        self.save(client).await
     }
 
     async fn update(&self, client: &OidcClient) -> Result<(), IamError> {
-        let mut g = self
-            .rows
-            .lock()
-            .map_err(|_| IamError::internal("oidc client repo mutex poisoned"))?;
-        let slot = g
-            .iter_mut()
-            .find(|c| c.tenant_id == client.tenant_id && c.client_id == client.client_id)
-            .ok_or_else(|| IamError::repository("oidc client not found"))?;
-        *slot = client.clone();
-        Ok(())
+        if self
+            .find(client.tenant_id, &client.client_id)
+            .await?
+            .is_none()
+        {
+            return Err(IamError::repository("oidc client not found"));
+        }
+        self.save(client).await
     }
 }
 
@@ -145,7 +194,7 @@ pub(crate) struct OidcClientBundle {
     pub jwks: Arc<dyn JwksPublishPort>,
     /// Handle to the underlying repo so the bootstrap path can seed a
     /// dev-mode confidential client without re-wrapping.
-    pub repo: Arc<InMemoryOidcClientRepo>,
+    pub repo: Arc<DocOidcClientRepo>,
 }
 
 impl std::fmt::Debug for OidcClientBundle {
@@ -167,8 +216,12 @@ pub(crate) struct BuildConfig {
 }
 
 /// Build the MED-004 bundle.
-pub(crate) fn build(cfg: BuildConfig) -> OidcClientBundle {
-    let repo = Arc::new(InMemoryOidcClientRepo::new());
+pub(crate) fn build(
+    cfg: BuildConfig,
+    docs: Arc<dyn DocStore>,
+    cipher: Arc<dyn SecretCipher>,
+) -> OidcClientBundle {
+    let repo = Arc::new(DocOidcClientRepo::new(docs, cipher));
     let clock = Arc::new(SystemClock);
     let cache = Arc::new(InMemoryJtiCache::new());
 
@@ -186,12 +239,11 @@ pub(crate) fn build(cfg: BuildConfig) -> OidcClientBundle {
         RotationConfig::standard(),
     ));
 
-    let token: Arc<dyn OidcClientTokenPort> = Arc::new(InMemoryOidcClientTokenAdapter {
+    let token: Arc<dyn OidcClientTokenPort> = Arc::new(OidcClientTokenAdapter {
         uc: token_uc,
         repo: Arc::clone(&repo),
     });
-    let rotate: Arc<dyn OidcClientRotatePort> =
-        Arc::new(InMemoryOidcClientRotateAdapter { uc: rotate_uc });
+    let rotate: Arc<dyn OidcClientRotatePort> = Arc::new(OidcClientRotateAdapter { uc: rotate_uc });
     let jwks: Arc<dyn JwksPublishPort> = Arc::new(SigningRegistryJwksAdapter {
         registry: cfg.registry,
     });
@@ -211,11 +263,11 @@ pub(crate) fn build(cfg: BuildConfig) -> OidcClientBundle {
 /// for the operator (we *do not* log it here — that decision belongs to
 /// the bootstrap module which already gates on
 /// `bootstrap.enabled`).
-pub(crate) fn seed_dev_client(
+pub(crate) async fn seed_dev_client(
     bundle: &OidcClientBundle,
     tenant_id: TenantId,
     client_id_str: &str,
-) -> (ClientId, String) {
+) -> Result<(ClientId, String), IamError> {
     let secret = "dev-client-secret-do-not-use-in-prod".to_owned();
     let now = OffsetDateTime::now_utc();
     let client = OidcClient {
@@ -230,30 +282,33 @@ pub(crate) fn seed_dev_client(
         created_at: now,
     };
     let id = client.client_id.clone();
-    bundle.repo.seed(client);
-    (id, secret)
+    match bundle.repo.create(&client).await {
+        // Kept from an earlier start, possibly with a rotated secret.
+        Ok(()) | Err(IamError::Conflict(_)) => Ok((id, secret)),
+        Err(e) => Err(e),
+    }
 }
 
 /// Wraps [`ClientCredentialsTokenUseCase`] behind the
 /// [`OidcClientTokenPort`] HTTP shape.
-struct InMemoryOidcClientTokenAdapter {
-    uc: Arc<ClientCredentialsTokenUseCase<InMemoryOidcClientRepo, SystemClock, InMemoryJtiCache>>,
+struct OidcClientTokenAdapter {
+    uc: Arc<ClientCredentialsTokenUseCase<DocOidcClientRepo, SystemClock, InMemoryJtiCache>>,
     /// Held to support the in-memory `client_id → tenant_id` lookup
     /// required by the OAuth2 token endpoint when no tenant prefix is
     /// supplied in the URL. Postgres-backed adapter would index on
     /// `(client_id)` for the same purpose.
-    repo: Arc<InMemoryOidcClientRepo>,
+    repo: Arc<DocOidcClientRepo>,
 }
 
-impl std::fmt::Debug for InMemoryOidcClientTokenAdapter {
+impl std::fmt::Debug for OidcClientTokenAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InMemoryOidcClientTokenAdapter")
+        f.debug_struct("OidcClientTokenAdapter")
             .finish_non_exhaustive()
     }
 }
 
 #[async_trait]
-impl OidcClientTokenPort for InMemoryOidcClientTokenAdapter {
+impl OidcClientTokenPort for OidcClientTokenAdapter {
     async fn issue(
         &self,
         _tenant_hint: Option<&str>,
@@ -289,6 +344,8 @@ impl OidcClientTokenPort for InMemoryOidcClientTokenAdapter {
         let tenant_id = self
             .repo
             .tenant_for_client(&client_id)
+            .await
+            .map_err(map_iam_to_token_port)?
             .ok_or(OidcClientPortError::InvalidClient)?;
 
         let out = self
@@ -357,19 +414,19 @@ fn sniff_client_id(assertion: &str) -> Result<ClientId, String> {
 
 /// Wraps [`RotateOidcClientSecretUseCase`] behind the
 /// [`OidcClientRotatePort`].
-struct InMemoryOidcClientRotateAdapter {
-    uc: Arc<RotateOidcClientSecretUseCase<InMemoryOidcClientRepo, SystemClock>>,
+struct OidcClientRotateAdapter {
+    uc: Arc<RotateOidcClientSecretUseCase<DocOidcClientRepo, SystemClock>>,
 }
 
-impl std::fmt::Debug for InMemoryOidcClientRotateAdapter {
+impl std::fmt::Debug for OidcClientRotateAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InMemoryOidcClientRotateAdapter")
+        f.debug_struct("OidcClientRotateAdapter")
             .finish_non_exhaustive()
     }
 }
 
 #[async_trait]
-impl OidcClientRotatePort for InMemoryOidcClientRotateAdapter {
+impl OidcClientRotatePort for OidcClientRotateAdapter {
     async fn rotate(
         &self,
         tenant_id: &str,
@@ -453,6 +510,8 @@ impl JwksPublishPort for SigningRegistryJwksAdapter {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::adapters::doc_store::MemoryDocStore;
+    use crate::adapters::secret_cipher::LocalSecretCipher;
     use secrecy::SecretString;
     use std::time::Duration;
     use sx_iam::config::JwtAlgorithm;
@@ -474,11 +533,17 @@ mod tests {
     }
 
     fn build_bundle() -> OidcClientBundle {
-        build(BuildConfig {
+        build_over(Arc::new(MemoryDocStore::default()))
+    }
+
+    fn build_over(docs: Arc<dyn DocStore>) -> OidcClientBundle {
+        let cipher = Arc::new(LocalSecretCipher::from_signing_key(b"unit-test-key"));
+        let cfg = BuildConfig {
             expected_audience: "https://sx.example/v1/oauth/token".into(),
             jwt_cfg: jwt_cfg(),
             registry: SigningKeyRegistry::empty(),
-        })
+        };
+        build(cfg, docs, cipher)
     }
 
     #[tokio::test]
@@ -493,7 +558,9 @@ mod tests {
     async fn rotate_returns_a_fresh_secret_and_grace_metadata() {
         let bundle = build_bundle();
         let tenant_id = TenantId::new();
-        let _ = seed_dev_client(&bundle, tenant_id, "acme-bot");
+        let _ = seed_dev_client(&bundle, tenant_id, "acme-bot")
+            .await
+            .unwrap();
         let resp = bundle
             .rotate
             .rotate(
@@ -506,6 +573,31 @@ mod tests {
         assert_eq!(resp.client_id, "acme-bot");
         assert!(!resp.new_secret.is_empty());
         assert!(resp.previous_expires_at > resp.rotated_at);
+    }
+
+    #[tokio::test]
+    async fn rotated_secret_survives_a_restart_and_is_not_stored_plain() {
+        let docs: Arc<dyn DocStore> = Arc::new(MemoryDocStore::default());
+        let tenant = TenantId::new();
+        let first = build_over(Arc::clone(&docs));
+        let (cid, _) = seed_dev_client(&first, tenant, "acme-bot").await.unwrap();
+        let rotated = first
+            .rotate
+            .rotate(&tenant.to_string(), "acme-bot", "actor")
+            .await
+            .unwrap()
+            .new_secret;
+
+        let second = build_over(Arc::clone(&docs));
+        let _ = seed_dev_client(&second, tenant, "acme-bot").await.unwrap();
+        let found = second.repo.find(tenant, &cid).await.unwrap().unwrap();
+        assert_eq!(found.secret.expose(), rotated);
+        let raw = docs
+            .get(&tenant.to_string(), "oidc_client", "acme-bot")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!raw.to_string().contains(&rotated));
     }
 
     #[tokio::test]
@@ -527,7 +619,9 @@ mod tests {
     async fn token_endpoint_happy_path_issues_jwt() {
         let bundle = build_bundle();
         let tenant_id = TenantId::new();
-        let (cid, secret) = seed_dev_client(&bundle, tenant_id, "acme-bot");
+        let (cid, secret) = seed_dev_client(&bundle, tenant_id, "acme-bot")
+            .await
+            .unwrap();
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let assertion = mint_assertion_for_test(
             cid.as_str(),
@@ -554,7 +648,9 @@ mod tests {
     async fn token_endpoint_wrong_secret_rejects_as_invalid_client() {
         let bundle = build_bundle();
         let tenant_id = TenantId::new();
-        let (cid, _secret) = seed_dev_client(&bundle, tenant_id, "acme-bot");
+        let (cid, _secret) = seed_dev_client(&bundle, tenant_id, "acme-bot")
+            .await
+            .unwrap();
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let assertion = mint_assertion_for_test(
             cid.as_str(),

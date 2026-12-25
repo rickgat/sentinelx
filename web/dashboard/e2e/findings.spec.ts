@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { login, logout } from "./helpers/auth";
+import { columnCells } from "./helpers/table";
 
 /**
  * The monolith seeds eight demo findings on first boot, spanning each of the
@@ -40,8 +41,8 @@ test.describe("findings page", () => {
       .poll(async () => bodyRows.count(), { timeout: 10_000 })
       .toBeGreaterThanOrEqual(MIN_SEED_FINDINGS);
 
-    // First column is a `<SeverityBadge>` for each row.
-    const severityCells = table.locator("tbody tr td:nth-child(1)");
+    // Every row carries a `<SeverityBadge>`.
+    const severityCells = await columnCells(page, "Severity");
     const cellCount = await severityCells.count();
     expect(cellCount).toBeGreaterThanOrEqual(MIN_SEED_FINDINGS);
   });
@@ -51,13 +52,11 @@ test.describe("findings page", () => {
   }) => {
     await page.goto("/dashboard/findings");
 
-    const table = page.getByRole("table");
-    await expect(table).toBeVisible({ timeout: 5_000 });
+    const cells = await columnCells(page, "Severity");
 
     for (const severity of SEVERITY_LABELS) {
       // Badge component renders the literal severity string inside a span.
-      const badge = table
-        .locator("tbody tr td:nth-child(1)")
+      const badge = cells
         .filter({ hasText: new RegExp(`^${severity}$`, "i") })
         .first();
       await expect(badge).toBeVisible({ timeout: 5_000 });
@@ -73,10 +72,12 @@ test.describe("findings page", () => {
       page.getByRole("heading", { name: "Findings" }),
     ).toBeVisible({ timeout: 5_000 });
 
-    await page.getByLabel("Status").selectOption("open");
+    const statusCells = await columnCells(page, "Status");
+    await page.getByRole("button", { name: /^Status/ }).click();
+    await page.getByRole("menuitemcheckbox", { name: /^open$/i }).click();
+    await page.keyboard.press("Escape");
 
-    // Every visible row in the body should now display "open" in column 4.
-    const statusCells = page.locator("tbody tr td:nth-child(4)");
+    // Every visible row should now display "open".
     const count = await statusCells.count();
     for (let i = 0; i < count; i += 1) {
       await expect(statusCells.nth(i)).toHaveText(/open/i, { timeout: 5_000 });

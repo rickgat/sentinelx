@@ -30,7 +30,9 @@ pub struct GrcConfigUpsertRequest {
     /// Connector kind as a wire string (`vanta` / `drata` / `servicenow`).
     #[validate(length(min = 1, max = 64))]
     pub kind: String,
-    /// ServiceNow only — instance URL, e.g. `https://acme.service-now.com`.
+    /// ServiceNow: instance URL, e.g. `https://acme.service-now.com`.
+    /// Drata: the custom connection's records URL, e.g.
+    /// `https://public-api.drata.com/public/v2/custom-connections/1/resources/2/records`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(length(max = 512))]
     pub instance_url: Option<String>,

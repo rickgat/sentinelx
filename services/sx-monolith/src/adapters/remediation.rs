@@ -43,6 +43,17 @@ pub(crate) struct RemediationBundle {
     pub llm: Arc<dyn LlmClient>,
 }
 
+/// Fan-out registry over the four vendor advisory sources.
+pub(crate) fn advisory_registry(http: &reqwest::Client) -> MultiSourceAdvisoryRegistry {
+    let sources: Vec<Arc<dyn VendorAdvisorySource>> = vec![
+        Arc::new(MsrcSource::with_client(http.clone())),
+        Arc::new(RedHatSource::with_client(http.clone())),
+        Arc::new(UbuntuSource::with_client(http.clone())),
+        Arc::new(CiscoSource::with_client(http.clone(), None)),
+    ];
+    MultiSourceAdvisoryRegistry::new(sources)
+}
+
 /// Build the remediation bundle.
 ///
 /// `http` is the shared HTTP client. Every vendor source is built with
@@ -56,13 +67,7 @@ pub(crate) struct RemediationBundle {
 /// and is only exposed inside the `x-api-key` header at request time.
 #[allow(dead_code)] // parent composition root wires this in
 pub(crate) fn build(http: reqwest::Client, ai_cfg: &AiCopilotConfig) -> RemediationBundle {
-    let sources: Vec<Arc<dyn VendorAdvisorySource>> = vec![
-        Arc::new(MsrcSource::with_client(http.clone())),
-        Arc::new(RedHatSource::with_client(http.clone())),
-        Arc::new(UbuntuSource::with_client(http.clone())),
-        Arc::new(CiscoSource::with_client(http.clone(), None)),
-    ];
-    let registry = Arc::new(MultiSourceAdvisoryRegistry::new(sources));
+    let registry = Arc::new(advisory_registry(&http));
 
     // Compose the LLM client. `llm_client::build` is the single seam that
     // chooses between the live `RealClaudeClient` (when `cfg.enabled`) and
@@ -102,7 +107,7 @@ mod tests {
             model: "claude-3-5-sonnet-latest".to_string(),
             max_tokens: 256,
             temperature: 0.2,
-            external_targets: Vec::new(),
+            ..AiCopilotConfig::default()
         }
     }
 

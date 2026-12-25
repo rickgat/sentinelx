@@ -2,25 +2,33 @@
 //!
 //! Probes a single target via `reqwest`, inspects the response headers
 //! for missing security controls, fingerprints the server, and emits a
-//! self-contained [`ScanRecord`]. Records are kept in an in-memory ring
-//! (cap 1000, newest-first) so `GET /v1/scans` can render history across
-//! reloads of the dashboard. NOT a persistent finding-repository write —
-//! engagement-bound findings come from heavier scanners (grype, nuclei).
+//! self-contained [`ScanRecord`]. The newest 1000 records per tenant are kept
+//! in the document store for `GET /v1/scans`. This is NOT a
+//! finding-repository write: engagement-bound findings come from heavier
+//! scanners.
+//!
+//! Every probe must name an engagement and pass the same authorization gate
+//! as the standalone API-DAST endpoint. Redirects are followed only within
+//! the authorised origin's host, so a 3xx cannot steer the probe elsewhere.
 
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::Client;
-use sx_api::port::{HttpHeaderScannerPort, Phase3PortError};
+use sx_api::port::{ApiDastScope, HttpHeaderScannerPort, Phase3PortError};
 use sx_api::view::scan_view::{HttpHeaderScanRequest, ScanFinding, ScanRecord};
 use sx_core::reference::header_enrichment::{hdr_enrichment, HdrEnrichment};
 use sx_core::reference::url_guard::validate_scan_target;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use url::Url;
 use uuid::Uuid;
 
-const CAP: usize = 1000;
+use super::api_dast::DastScopeAuthorizer;
+use super::doc_store::{DocStore, Docs};
+
+const CAP: u32 = 1000;
 
 /// Required security headers the scanner checks for.
 const REQUIRED_HEADERS: &[(&str, &str, &str, &str)] = &[
@@ -62,20 +70,58 @@ const REQUIRED_HEADERS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// In-memory scanner backed by a shared `reqwest::Client`.
-#[derive(Debug)]
+/// Scanner backed by a shared `reqwest::Client`.
 pub(crate) struct HttpHeaderScanner {
     http: Client,
-    records: Mutex<Vec<ScanRecord>>,
+    authorizer: Arc<dyn DastScopeAuthorizer>,
+    records: Docs<ScanRecord>,
+}
+
+impl std::fmt::Debug for HttpHeaderScanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpHeaderScanner").finish_non_exhaustive()
+    }
+}
+
+/// Maximum same-host redirect hops followed by a probe.
+const MAX_REDIRECTS: usize = 5;
+
+/// Build the bundle's scanner with a dedicated client whose redirect policy
+/// never leaves the host the engagement gate authorised.
+///
+/// # Errors
+/// Returns an error when the HTTP client cannot be constructed.
+pub(crate) fn build(
+    authorizer: Arc<dyn DastScopeAuthorizer>,
+    docs: Arc<dyn DocStore>,
+) -> anyhow::Result<HttpHeaderScanner> {
+    let http = Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let same_host = attempt
+                .previous()
+                .first()
+                .is_some_and(|first| first.host() == attempt.url().host());
+            if same_host && attempt.previous().len() <= MAX_REDIRECTS {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+        .map_err(|e| anyhow::anyhow!("http-header scanner client: {e}"))?;
+    Ok(HttpHeaderScanner::new(http, authorizer, docs))
 }
 
 impl HttpHeaderScanner {
-    /// Build a new scanner. The caller supplies the workspace HTTP client
-    /// so the connection pool is shared with the rest of the monolith.
-    pub(crate) fn new(http: Client) -> Self {
+    fn new(
+        http: Client,
+        authorizer: Arc<dyn DastScopeAuthorizer>,
+        docs: Arc<dyn DocStore>,
+    ) -> Self {
         Self {
             http,
-            records: Mutex::new(Vec::new()),
+            authorizer,
+            records: Docs::new(docs, "http_scan", CAP),
         }
     }
 
@@ -223,7 +269,28 @@ impl HttpHeaderScannerPort for HttpHeaderScanner {
         req: HttpHeaderScanRequest,
         tenant_id: String,
     ) -> Result<ScanRecord, Phase3PortError> {
+        let Some(engagement_id) = req.engagement_id.clone() else {
+            return Err(Phase3PortError::Invalid(
+                "engagement_id is required: scans run only under an active engagement".into(),
+            ));
+        };
         let url = Self::normalise_target(&req.target).await?;
+        let parsed = Url::parse(&url).map_err(|e| Phase3PortError::Invalid(e.to_string()))?;
+        let scope = ApiDastScope {
+            engagement_id,
+            // The port carries no principal; the gate uses this only as
+            // request metadata, never for the decision.
+            actor: String::new(),
+        };
+        if let Err(reason) = self.authorizer.authorize(&tenant_id, &scope, &parsed).await {
+            tracing::warn!(
+                tenant_id = %tenant_id,
+                engagement_id = %scope.engagement_id,
+                reason = %reason,
+                "http-header scan denied by engagement gate",
+            );
+            return Err(Phase3PortError::Forbidden(reason));
+        }
         let started_at = Self::now_rfc3339();
 
         let probe = self.probe(&url).await;
@@ -251,36 +318,24 @@ impl HttpHeaderScannerPort for HttpHeaderScanner {
             findings,
         };
 
-        // Persist newest-first; cap to CAP.
-        let mut guard = self
-            .records
-            .lock()
-            .map_err(|_| Phase3PortError::Internal("scanner store poisoned".into()))?;
-        guard.insert(0, record.clone());
-        if guard.len() > CAP {
-            guard.truncate(CAP);
-        }
+        self.records
+            .put(&record.tenant_id, &record.id, &record)
+            .await?;
         Ok(record)
     }
 
     async fn list(
         &self,
+        tenant_id: &str,
         engagement_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ScanRecord>, Phase3PortError> {
-        let guard = self
-            .records
-            .lock()
-            .map_err(|_| Phase3PortError::Internal("scanner store poisoned".into()))?;
-        Ok(guard
-            .iter()
-            .filter(|r| match engagement_id {
-                Some(want) => r.engagement_id.as_deref() == Some(want),
-                None => true,
-            })
-            .take(limit)
-            .cloned()
-            .collect())
+        let mut records = self.records.all(tenant_id).await?;
+        if let Some(want) = engagement_id {
+            records.retain(|r| r.engagement_id.as_deref() == Some(want));
+        }
+        records.truncate(limit);
+        Ok(records)
     }
 
     async fn get(
@@ -288,14 +343,7 @@ impl HttpHeaderScannerPort for HttpHeaderScanner {
         tenant_id: &str,
         scan_id: &str,
     ) -> Result<Option<ScanRecord>, Phase3PortError> {
-        let guard = self
-            .records
-            .lock()
-            .map_err(|_| Phase3PortError::Internal("scanner store poisoned".into()))?;
-        Ok(guard
-            .iter()
-            .find(|r| r.id == scan_id && r.tenant_id == tenant_id)
-            .cloned())
+        Ok(self.records.get(tenant_id, scan_id).await?)
     }
 }
 
@@ -303,6 +351,68 @@ impl HttpHeaderScannerPort for HttpHeaderScanner {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    struct FixedAuthorizer(Result<(), String>);
+
+    #[async_trait]
+    impl DastScopeAuthorizer for FixedAuthorizer {
+        async fn authorize(&self, _: &str, _: &ApiDastScope, _: &Url) -> Result<(), String> {
+            self.0.clone()
+        }
+    }
+
+    fn scanner(verdict: Result<(), String>) -> HttpHeaderScanner {
+        build(
+            Arc::new(FixedAuthorizer(verdict)),
+            Arc::new(super::super::doc_store::MemoryDocStore::default()),
+        )
+        .expect("client")
+    }
+
+    #[tokio::test]
+    async fn run_requires_an_engagement() {
+        let req = HttpHeaderScanRequest {
+            target: "https://203.0.113.7/".into(),
+            engagement_id: None,
+        };
+        let err = scanner(Ok(())).run(req, "t".into()).await.unwrap_err();
+        assert!(matches!(err, Phase3PortError::Invalid(m) if m.contains("engagement_id")));
+    }
+
+    #[tokio::test]
+    async fn run_denied_by_gate_sends_nothing_and_records_nothing() {
+        let s = scanner(Err("outside time window".into()));
+        let req = HttpHeaderScanRequest {
+            target: "https://203.0.113.7/".into(),
+            engagement_id: Some(Uuid::now_v7().to_string()),
+        };
+        let err = s.run(req, "t".into()).await.unwrap_err();
+        assert!(matches!(err, Phase3PortError::Forbidden(_)));
+        assert!(s.list("t", None, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_follow_redirects_to_another_host() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        // Same listener, different host name.
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("http://localhost:{port}/other")),
+            )
+            .mount(&server)
+            .await;
+        let resp = scanner(Ok(()))
+            .probe(&format!("http://127.0.0.1:{port}/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 302);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn normalise_target_prepends_https() {
@@ -385,7 +495,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let scanner = HttpHeaderScanner::new(Client::builder().build().unwrap());
+        let scanner = scanner(Ok(()));
         // Drive the header-evaluation path directly. The SSRF guard in
         // `normalise_target` would (correctly) reject `wiremock`'s
         // loopback URL; the enrichment-on-wire regression net does not

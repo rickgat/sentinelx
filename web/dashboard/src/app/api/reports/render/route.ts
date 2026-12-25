@@ -18,9 +18,7 @@ import { apiPost, ApiError } from "@/lib/api-client";
  * Backend response:
  *   { filename, mime_type, byte_count, inline_payload? }
  *
- * For text formats (sarif/stix/csv) `inline_payload` is base64-encoded.
- * For PDF formats the binary is fetched by the dashboard separately
- * (current monolith returns base64 for those too).
+ * `inline_payload` is the finished file, base64-encoded, for every format.
  */
 
 const ALLOWED_FORMATS: ReadonlyArray<string> = [

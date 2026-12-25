@@ -9,6 +9,7 @@ pub mod anti_abuse;
 pub mod audit;
 pub mod bootstrap;
 pub mod cloud;
+pub mod code_scan;
 pub mod collab;
 pub mod database;
 pub mod discovery;
@@ -30,6 +31,7 @@ pub mod risk_weights;
 pub mod saml;
 pub mod secrets;
 pub mod server;
+pub mod smtp;
 pub mod telemetry;
 pub mod tenant_risk;
 pub mod tsa;
@@ -38,15 +40,18 @@ pub mod webhooks;
 use serde::Deserialize;
 use validator::Validate;
 
-pub use self::ai_copilot::{AiCopilotConfig, ExternalLlmTarget};
+pub use self::ai_copilot::{AiCopilotConfig, AiProvider, ExternalLlmTarget};
 pub use self::anti_abuse::AntiAbuseConfig;
 pub use self::audit::AuditConfig;
 pub use self::bootstrap::BootstrapConfig;
 pub use self::cloud::{AwsConfig, AzureConfig, CloudConfig, GcpConfig};
+pub use self::code_scan::CodeScanConfig;
 pub use self::collab::CollabConfig;
 pub use self::database::DatabaseConfig;
 pub use self::discovery::DiscoveryConfig;
-pub use self::engagement::{DenylistEntry, DenylistKind, EngagementConfig, Intensity};
+pub use self::engagement::{
+    DenylistEntry, DenylistKind, DomainVerificationConfig, EngagementConfig, Intensity,
+};
 pub use self::github::GithubConfig;
 pub use self::graph::GraphConfig;
 pub use self::iam::{Argon2Params, IamConfig, LockoutPolicy};
@@ -66,6 +71,7 @@ pub use self::risk_weights::{RiskWeightsConfig, WEIGHTS_SUM_MAX, WEIGHTS_SUM_MIN
 pub use self::saml::{SamlConfig, XmlDsigConfig, XmlDsigVerifierKind};
 pub use self::secrets::{AzureKekConfig, KekConfig, KekProviderKind, SecretsConfig};
 pub use self::server::{RateLimitConfig, ServerConfig};
+pub use self::smtp::{SmtpConfig, SmtpSecurity};
 pub use self::telemetry::{LogFormat, LogLevel, TelemetryConfig};
 pub use self::tenant_risk::{EffectiveRiskConfig, RiskThresholdsConfig, TenantRiskOverride};
 pub use self::tsa::{
@@ -271,6 +277,16 @@ pub struct Settings {
     #[serde(default)]
     #[validate(nested)]
     pub release_channel: ReleaseChannelConfig,
+
+    /// Source-tree scanning for pentest runs. Disabled by default.
+    #[serde(default)]
+    #[validate(nested)]
+    pub code_scan: CodeScanConfig,
+
+    /// Outbound e-mail. Disabled by default.
+    #[serde(default)]
+    #[validate(nested)]
+    pub smtp: SmtpConfig,
 }
 
 impl Settings {
@@ -305,6 +321,8 @@ impl Settings {
         self.audit.check_invariants()?;
         self.integrations.check_invariants()?;
         self.release_channel.check_invariants()?;
+        self.code_scan.check_invariants()?;
+        self.smtp.check_invariants()?;
         self.assert_production_safe()?;
         Ok(())
     }

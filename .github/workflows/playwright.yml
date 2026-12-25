@@ -41,9 +41,13 @@ env:
   RUSTFLAGS: "-D warnings"
   # Dashboard <-> monolith wiring. The dashboard's runtime env validator
   # (web/dashboard/src/lib/env.ts) requires NEXT_PUBLIC_SX_API_URL to be a
-  # valid URL; defaulting it here keeps `next dev` happy without an
+  # valid URL; defaulting it here spares us an
   # `.env.local` file.
   NEXT_PUBLIC_SX_API_URL: "http://127.0.0.1:8080"
+  NEXT_PUBLIC_ALLOW_CREDENTIALS_LOGIN: "true"
+  NEXT_PUBLIC_DEFAULT_TENANT_ID: "01010101-0101-0101-0101-010101010101"
+  AUTH_URL: "http://localhost:3000"
+  AUTH_TRUST_HOST: "true"
   # Seed accounts — match `web/dashboard/e2e/README.md` §Seed accounts
   # and the bootstrap block in `config/sentinelx.dev.example.yaml`.
   # Tenant id is `bootstrap.admin_tenant_id`; admin password is
@@ -120,10 +124,20 @@ jobs:
           tail -n 200 /tmp/sx-e2e/sx-monolith.log || true
           exit 1
 
-      - name: Boot dashboard (next dev, background)
+      # The production build is what ships: dev mode relaxes the CSP and the
+      # cookie flags, so it hides failures.
+      - name: Build dashboard
         working-directory: web/dashboard
         run: |
-          nohup npm run dev > /tmp/sx-e2e/dashboard.log 2>&1 &
+          AUTH_SECRET="$(openssl rand -hex 32)"
+          export AUTH_SECRET
+          echo "AUTH_SECRET=$AUTH_SECRET" >> "$GITHUB_ENV"
+          npm run build
+
+      - name: Boot dashboard (background)
+        working-directory: web/dashboard
+        run: |
+          nohup npm run start > /tmp/sx-e2e/dashboard.log 2>&1 &
           echo $! > /tmp/sx-e2e/dashboard.pid
           for i in $(seq 1 90); do
             if nc -z 127.0.0.1 3000; then
